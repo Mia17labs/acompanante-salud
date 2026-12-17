@@ -47,8 +47,25 @@ AYUDA = (
     "6. medicacion añadir: apuntar un medicamento.\n"
     "7. historial: ver tu historial de salud y sus botones.\n"
     "8. historial añadir: apuntar algo en tu historial de salud.\n"
-    "9. ayuda: volver a ver esta ayuda."
+    "9. ayuda: volver a ver esta ayuda.\n"
+    "10. iniciar: abrir el menú con botones.\n"
+    "11. menu: lo mismo que iniciar."
 )
+
+MENU = (
+    "¿Qué quieres hacer?\n"
+    "Pulsa uno de los botones."
+)
+
+
+def _respuesta_menu() -> Respuesta:
+    botones = [
+        [_boton("Ver citas", "menu:citas"), _boton("Añadir cita", "menu:anadir")],
+        [_boton("Tomas de tensión", "menu:tensiones"), _boton("Apuntar tensión", "menu:tension")],
+        [_boton("Medicamentos", "menu:medicacion"), _boton("Historial", "menu:historial")],
+        [_boton("Inicio", "menu:inicio"), _boton("Ayuda", "menu:ayuda")],
+    ]
+    return Respuesta(MENU, botones=botones)
 
 PROXIMAS_AHORA_CITAS = "Ahora se llama citas"
 
@@ -851,6 +868,8 @@ def _texto_propuestas(citas: list[Cita]) -> str:
 # Valor True = la orden requiere argumentos; False = orden simple (sin argumentos).
 _ORDENES_CONOCIDAS: dict[str, bool] = {
     "ayuda": False,
+    "menu": False,
+    "iniciar": False,
     "citas": False,
     "proximas": False,
     "añadir": True,
@@ -1318,6 +1337,8 @@ def _responder(
         _modificaciones_historial.pop(clave, None)
 
     # Procesar órdenes conocidas
+    if es_orden and orden in ("menu", "iniciar"):
+        return _respuesta_menu()
     if es_orden and orden == "proximas":
         return PROXIMAS_AHORA_CITAS
     if es_orden and orden == "añadir":
@@ -1440,6 +1461,26 @@ def responder_callback(con, cfg: Config, datos: str, chat_id=None) -> Respuesta:
     """Responde a un botón pulsado en Telegram."""
     clave = _clave_chat(chat_id)
     prefijo, _, valor = datos.partition(":")
+
+    if prefijo == "menu":
+        comandos = {
+            "citas": "/citas",
+            "anadir": "/añadir",
+            "tensiones": "/tensiones",
+            "medicacion": "/medicacion",
+            "historial": "/historial",
+        }
+        if valor in comandos:
+            return responder(
+                con, cfg, comandos[valor], ahora=ahora_local(cfg), chat_id=chat_id
+            )
+        if valor == "tension":
+            return Respuesta(TEXTO_TENSION)
+        if valor == "inicio":
+            return _respuesta_menu()
+        if valor == "ayuda":
+            return Respuesta(AYUDA)
+        return Respuesta(BOTON_CADUCADO)
 
     if prefijo == "cambiar":
         cita = _cita_por_id(con, valor)

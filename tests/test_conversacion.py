@@ -24,6 +24,7 @@ from acompanante.conversacion import (
     SIN_TENSION,
     TENSION_PIDE_FECHA,
     TENSION_PIDE_VALORES,
+    TEXTO_TENSION,
     debe_responder,
     responder,
     responder_callback,
@@ -967,7 +968,7 @@ def test_ayuda_tiene_una_linea_por_comando(cfg):
 
     assert respuesta == AYUDA
     lineas = respuesta.splitlines()
-    assert len(lineas) == 10
+    assert len(lineas) == 12
     assert lineas[0] == "Puedo hacer estas cosas:"
     assert lineas[1] == "1. añadir: apuntar una cita nueva."
     assert lineas[2] == "2. citas: ver tus citas y sus botones."
@@ -981,6 +982,8 @@ def test_ayuda_tiene_una_linea_por_comando(cfg):
     assert lineas[7] == "7. historial: ver tu historial de salud y sus botones."
     assert lineas[8] == "8. historial añadir: apuntar algo en tu historial de salud."
     assert lineas[9] == "9. ayuda: volver a ver esta ayuda."
+    assert lineas[10] == "10. iniciar: abrir el menú con botones."
+    assert lineas[11] == "11. menu: lo mismo que iniciar."
     assert "cambiar" not in respuesta
     assert "borrar" not in respuesta
 
@@ -1632,3 +1635,48 @@ def test_borrar_historial_escribiendo_no_no_borra(cfg):
 
     assert respuesta == "No la he borrado. No se ha borrado nada."
     assert len(entradas) == 1
+
+
+def test_menu_y_iniciar_muestran_botones_de_inicio(cfg):
+    con = db.conectar(cfg.ruta_bd)
+    menu = responder(con, cfg, "/menu")
+    inicio = responder(con, cfg, "/iniciar")
+    start = responder(con, cfg, "/start")
+    con.close()
+
+    assert str(menu) == "¿Qué quieres hacer?\nPulsa uno de los botones."
+    assert inicio == menu
+    assert start == NO_ENTENDIDO
+    assert menu.botones == [
+        [
+            {"text": "Ver citas", "callback_data": "menu:citas"},
+            {"text": "Añadir cita", "callback_data": "menu:anadir"},
+        ],
+        [
+            {"text": "Tomas de tensión", "callback_data": "menu:tensiones"},
+            {"text": "Apuntar tensión", "callback_data": "menu:tension"},
+        ],
+        [
+            {"text": "Medicamentos", "callback_data": "menu:medicacion"},
+            {"text": "Historial", "callback_data": "menu:historial"},
+        ],
+        [
+            {"text": "Inicio", "callback_data": "menu:inicio"},
+            {"text": "Ayuda", "callback_data": "menu:ayuda"},
+        ],
+    ]
+
+
+def test_botones_del_menu_abren_sus_secciones(cfg):
+    con = db.conectar(cfg.ruta_bd)
+    assert responder_callback(con, cfg, "menu:citas") == "No tienes citas apuntadas."
+    assert responder_callback(con, cfg, "menu:anadir") == ANADIR_PIDE_TITULO
+    assert responder_callback(con, cfg, "menu:tension") == TEXTO_TENSION
+    assert responder_callback(con, cfg, "menu:ayuda") == AYUDA
+    inicio = responder_callback(con, cfg, "menu:inicio")
+    assert str(inicio) == "¿Qué quieres hacer?\nPulsa uno de los botones."
+    assert inicio.botones[0][0]["callback_data"] == "menu:citas"
+    assert responder_callback(con, cfg, "menu:no-existe") == (
+        "Ese botón ya no vale. Escribe /ayuda para ver lo que sé hacer."
+    )
+    con.close()

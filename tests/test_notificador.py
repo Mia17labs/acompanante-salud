@@ -13,6 +13,7 @@ from acompanante.notificador import (
     contestar_callback,
     crear_notificador,
     descargar_foto,
+    formatear_texto_telegram,
     leer_mensajes,
     registrar_comandos_telegram,
 )
@@ -40,7 +41,11 @@ def test_telegram_manda_el_texto():
     p = peticiones[0]
     assert p.full_url == "https://api.telegram.org/bot123:ABC/sendMessage"
     datos = urllib.parse.parse_qs(p.data.decode())
-    assert datos == {"chat_id": ["999"], "text": ["Recordatorio de salud."]}
+    assert datos == {
+        "chat_id": ["999"],
+        "text": ["<b>Recordatorio de salud.</b>"],
+        "parse_mode": ["HTML"],
+    }
 
 
 def test_telegram_manda_los_botones_inline():
@@ -56,7 +61,8 @@ def test_telegram_manda_los_botones_inline():
 
     datos = urllib.parse.parse_qs(peticiones[0].data.decode())
     assert datos["chat_id"] == ["999"]
-    assert datos["text"] == ["Estas son tus citas."]
+    assert datos["text"] == ["<b>Estas son tus citas.</b>"]
+    assert datos["parse_mode"] == ["HTML"]
     assert json.loads(datos["reply_markup"][0]) == {"inline_keyboard": botones}
 
 
@@ -284,9 +290,11 @@ def test_registrar_comandos_telegram_exito():
     assert p.get_method() == "POST"
     datos = json.loads(p.data.decode())
     assert "commands" in datos
-    assert len(datos["commands"]) == 7
+    assert len(datos["commands"]) == 9
     nombres = [c["command"] for c in datos["commands"]]
     assert nombres == [
+        "iniciar",
+        "menu",
         "ayuda",
         "anadir",
         "citas",
@@ -314,3 +322,13 @@ def test_registrar_comandos_telegram_fallo_silencioso():
 def test_registrar_comandos_telegram_sin_token():
     ok = registrar_comandos_telegram("")
     assert ok is False
+
+
+def test_formatear_texto_telegram_da_jerarquia_y_escapa_html():
+    texto = "Cita guardada:\n1. Lleva <b> & volante\nLugar: Centro de salud\n¿La guardo?"
+    resultado = formatear_texto_telegram(texto)
+
+    assert "<b>Cita guardada:</b>" in resultado
+    assert "<b>1.</b> Lleva &lt;b&gt; &amp; volante" in resultado
+    assert "<b>Lugar:</b> Centro de salud" in resultado
+    assert "<b>¿La guardo?</b>" in resultado

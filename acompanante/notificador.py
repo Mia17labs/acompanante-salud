@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import html
 import json
+import re
 import urllib.parse
 import urllib.request
 
@@ -22,6 +24,58 @@ class NotificadorConsola:
         print("-" * 40)
 
 
+_ETIQUETAS_TELEGRAM = {
+    "Dónde",
+    "Lugar",
+    "Nota",
+    "Para prepararte",
+    "Deja preparado",
+    "Preparación",
+    "Archivos",
+    "Pruebas",
+}
+
+
+def formatear_texto_telegram(texto: str) -> str:
+    """Da jerarquía visual al texto para Telegram sin cambiar lo que se lee.
+
+    El texto se escapa antes de añadir etiquetas HTML sencillas: títulos en
+    negrita, etiquetas conocidas, números de lista y preguntas destacadas.
+    """
+    lineas = []
+    for indice, linea in enumerate(texto.splitlines()):
+        limpia = linea.strip()
+        if indice == 0 and limpia.endswith((".", ":")) and len(limpia) <= 80:
+            lineas.append(f"<b>{html.escape(linea, quote=False)}</b>")
+        elif limpia.endswith(":") and len(limpia) <= 60 and not limpia[:1].isdigit():
+            lineas.append(f"<b>{html.escape(linea, quote=False)}</b>")
+        elif limpia.startswith("¿") and limpia.endswith("?") and len(limpia) <= 90:
+            lineas.append(f"<b>{html.escape(linea, quote=False)}</b>")
+        elif re.match(r"^\[\d+\]\s", linea):
+            numero, resto = linea.split("] ", 1)
+            lineas.append(
+                f"<b>{html.escape(numero + ']', quote=False)}</b> "
+                f"{html.escape(resto, quote=False)}"
+            )
+        elif re.match(r"^\d+\.\s", linea):
+            numero, resto = linea.split(". ", 1)
+            lineas.append(
+                f"<b>{html.escape(numero + '.', quote=False)}</b> "
+                f"{html.escape(resto, quote=False)}"
+            )
+        else:
+            etiqueta = limpia.split(":", 1)[0]
+            if etiqueta in _ETIQUETAS_TELEGRAM and ":" in limpia:
+                resto = limpia.split(":", 1)[1]
+                lineas.append(
+                    f"<b>{html.escape(etiqueta + ':', quote=False)}</b>"
+                    f"{html.escape(resto, quote=False)}"
+                )
+            else:
+                lineas.append(html.escape(linea, quote=False))
+    return "\n".join(lineas)
+
+
 class NotificadorTelegram:
     """Manda el aviso como mensaje de Telegram con la API oficial de bots (gratis)."""
 
@@ -38,7 +92,11 @@ class NotificadorTelegram:
         self._abrir = abrir
 
     def enviar(self, texto: str, botones=None) -> None:
-        datos = {"chat_id": self.chat_id, "text": texto}
+        datos = {
+            "chat_id": self.chat_id,
+            "text": formatear_texto_telegram(texto),
+            "parse_mode": "HTML",
+        }
         if botones:
             datos["reply_markup"] = json.dumps({"inline_keyboard": botones})
         cuerpo_datos = urllib.parse.urlencode(datos).encode()
@@ -260,6 +318,8 @@ def registrar_comandos_telegram(token: str, abrir=None) -> bool:
         return False
 
     comandos = [
+        {"command": "iniciar", "description": "Abrir el menú con botones"},
+        {"command": "menu", "description": "Ver botones para moverte"},
         {"command": "ayuda", "description": "Ver lo que sé hacer"},
         {"command": "anadir", "description": "Apuntar una cita nueva"},
         {"command": "citas", "description": "Ver tus citas"},
