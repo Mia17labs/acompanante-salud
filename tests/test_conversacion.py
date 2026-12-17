@@ -455,7 +455,7 @@ def test_cambiar_ensena_la_cita_actual_y_la_nueva_y_pide_confirmacion(cfg):
     assert f"[{cita.id}] jueves 12 de noviembre a las 8:30: Analítica (Centro de salud)" in respuesta
     assert "Quedará así:" in respuesta
     assert f"[{cita.id}] viernes 13 de noviembre a las 9:45: Analítica (Centro de salud)" in respuesta
-    assert "¿La cambio? Responde sí o no." in respuesta
+    assert "¿Cambiar cita/fecha? Responde sí o no." in respuesta
     assert citas[0].fecha_hora == datetime(2026, 11, 12, 8, 30)
 
 
@@ -739,22 +739,53 @@ def test_borrar_tension_sin_numero_avisa(cfg):
     assert "/borrar-tension 1" in respuesta
 
 
-def test_boton_cambiar_pide_la_fecha_y_cambia_la_cita(cfg):
+def test_boton_cambiar_pide_la_fecha_y_confirma_antes_de_cambiar(cfg):
     con, cita = guardar_cita_de_ejemplo(cfg)
 
     respuesta = responder_callback(con, cfg, f"cambiar:{cita.id}")
     assert "Escribe la nueva fecha y hora." in respuesta
     assert "jueves 12 de noviembre a las 8:30" in respuesta
 
-    respuesta = responder(
+    propuesta = responder(
         con, cfg, "13/11/2026 9:45", ahora=datetime(2026, 11, 9, 9, 0)
     )
+    antes_de_confirmar = db.listar_citas(con)
+    assert "Quedará así:" in propuesta
+    assert "¿Cambiar cita/fecha? Responde sí o no." in propuesta
+    assert antes_de_confirmar[0].fecha_hora == datetime(2026, 11, 12, 8, 30)
+
+    respuesta = responder(con, cfg, "sí")
     citas = db.listar_citas(con)
     con.close()
 
     assert "Cita cambiada:" in respuesta
     assert citas[0].fecha_hora == datetime(2026, 11, 13, 9, 45)
     assert citas[0].titulo == "Analítica"
+
+
+def test_boton_cambiar_cancelar_no_cambia_la_cita(cfg):
+    con, cita = guardar_cita_de_ejemplo(cfg)
+    responder_callback(con, cfg, f"cambiar:{cita.id}")
+    responder(con, cfg, "13/11/2026 9:45", ahora=datetime(2026, 11, 9, 9, 0))
+
+    respuesta = responder(con, cfg, "no")
+    citas = db.listar_citas(con)
+    con.close()
+
+    assert respuesta == "No la he cambiado. No se ha cambiado nada."
+    assert citas[0].fecha_hora == datetime(2026, 11, 12, 8, 30)
+
+
+def test_boton_cambiar_se_puede_cancelar_al_pedir_la_fecha(cfg):
+    con, cita = guardar_cita_de_ejemplo(cfg)
+    responder_callback(con, cfg, f"cambiar:{cita.id}")
+
+    respuesta = responder(con, cfg, "no")
+    citas = db.listar_citas(con)
+    con.close()
+
+    assert respuesta == "No la he cambiado. No se ha cambiado nada."
+    assert citas[0].fecha_hora == datetime(2026, 11, 12, 8, 30)
 
 
 def test_boton_cambiar_con_fecha_mal_la_vuelve_a_pedir(cfg):
@@ -776,12 +807,12 @@ def test_boton_borrar_cita_pide_confirmacion_y_borra(cfg):
     assert "Vas a borrar esta cita:" in respuesta
     assert respuesta.botones == [
         [
-            {"text": "Sí", "callback_data": "confirmar_borrar_citas"},
-            {"text": "No", "callback_data": "cancelar_borrar_citas"},
+            {"text": "Sí", "callback_data": f"confirmar_borrar_citas:{cita.id}"},
+            {"text": "No", "callback_data": f"cancelar_borrar_citas:{cita.id}"},
         ]
     ]
 
-    respuesta = responder_callback(con, cfg, "confirmar_borrar_citas")
+    respuesta = responder_callback(con, cfg, f"confirmar_borrar_citas:{cita.id}")
     citas = db.listar_citas(con)
     con.close()
 
@@ -793,12 +824,30 @@ def test_boton_borrar_cita_cancelar_no_borra(cfg):
     con, cita = guardar_cita_de_ejemplo(cfg)
     responder_callback(con, cfg, f"borrar_cita:{cita.id}")
 
-    respuesta = responder_callback(con, cfg, "cancelar_borrar_citas")
+    respuesta = responder_callback(con, cfg, f"cancelar_borrar_citas:{cita.id}")
     citas = db.listar_citas(con)
     con.close()
 
     assert respuesta == "No la he borrado. No se ha borrado nada."
     assert len(citas) == 1
+
+
+def test_boton_borrar_antiguo_no_borra_otra_cita(cfg):
+    con = db.conectar(cfg.ruta_bd)
+    cita_a = Cita(titulo="Cita A", fecha_hora=datetime(2026, 11, 12, 8, 30))
+    cita_b = Cita(titulo="Cita B", fecha_hora=datetime(2026, 11, 13, 9, 0))
+    db.guardar_cita(con, cita_a)
+    db.guardar_cita(con, cita_b)
+
+    responder_callback(con, cfg, f"borrar_cita:{cita_a.id}")
+    responder_callback(con, cfg, f"borrar_cita:{cita_b.id}")
+    # Se pulsa el "Sí" del mensaje de A cuando el pendiente ya es B.
+    respuesta = responder_callback(con, cfg, f"confirmar_borrar_citas:{cita_a.id}")
+    quedan = db.listar_citas(con)
+    con.close()
+
+    assert respuesta == "Ese botón ya no vale. Escribe /ayuda para ver lo que sé hacer."
+    assert [cita.titulo for cita in quedan] == ["Cita A", "Cita B"]
 
 
 def test_boton_borrar_tension_pide_confirmacion_y_borra(cfg):
@@ -809,12 +858,12 @@ def test_boton_borrar_tension_pide_confirmacion_y_borra(cfg):
     assert "Vas a borrar esta toma de tensión:" in respuesta
     assert respuesta.botones == [
         [
-            {"text": "Sí", "callback_data": "confirmar_borrar_tension"},
-            {"text": "No", "callback_data": "cancelar_borrar_tension"},
+            {"text": "Sí", "callback_data": f"confirmar_borrar_tension:{toma.id}"},
+            {"text": "No", "callback_data": f"cancelar_borrar_tension:{toma.id}"},
         ]
     ]
 
-    respuesta = responder_callback(con, cfg, "confirmar_borrar_tension")
+    respuesta = responder_callback(con, cfg, f"confirmar_borrar_tension:{toma.id}")
     tomas = db.listar_tensiones(con)
     con.close()
 
@@ -1396,12 +1445,20 @@ def test_boton_borrar_medicacion_pide_confirmacion_y_borra(cfg):
     assert "¿Lo borro? Responde sí o no." in respuesta
     assert respuesta.botones == [
         [
-            {"text": "Sí", "callback_data": "confirmar_borrar_medicacion"},
-            {"text": "No", "callback_data": "cancelar_borrar_medicacion"},
+            {
+                "text": "Sí",
+                "callback_data": f"confirmar_borrar_medicacion:{medicacion.id}",
+            },
+            {
+                "text": "No",
+                "callback_data": f"cancelar_borrar_medicacion:{medicacion.id}",
+            },
         ]
     ]
 
-    respuesta = responder_callback(con, cfg, "confirmar_borrar_medicacion")
+    respuesta = responder_callback(
+        con, cfg, f"confirmar_borrar_medicacion:{medicacion.id}"
+    )
     medicaciones = db.listar_medicaciones(con)
     con.close()
 
@@ -1415,7 +1472,9 @@ def test_boton_borrar_medicacion_cancelar_no_borra(cfg):
     medicacion = db.listar_medicaciones(con)[0]
     responder_callback(con, cfg, f"borrar_medicacion:{medicacion.id}")
 
-    respuesta = responder_callback(con, cfg, "cancelar_borrar_medicacion")
+    respuesta = responder_callback(
+        con, cfg, f"cancelar_borrar_medicacion:{medicacion.id}"
+    )
     medicaciones = db.listar_medicaciones(con)
     con.close()
 
@@ -1570,12 +1629,20 @@ def test_boton_borrar_historial_pide_confirmacion_y_borra(cfg):
     assert "Vas a borrar esta entrada del historial:" in respuesta
     assert respuesta.botones == [
         [
-            {"text": "Sí", "callback_data": "confirmar_borrar_historial"},
-            {"text": "No", "callback_data": "cancelar_borrar_historial"},
+            {
+                "text": "Sí",
+                "callback_data": f"confirmar_borrar_historial:{entrada_id}",
+            },
+            {
+                "text": "No",
+                "callback_data": f"cancelar_borrar_historial:{entrada_id}",
+            },
         ]
     ]
 
-    respuesta = responder_callback(con, cfg, "confirmar_borrar_historial")
+    respuesta = responder_callback(
+        con, cfg, f"confirmar_borrar_historial:{entrada_id}"
+    )
     entradas = db.listar_historial(con)
     con.close()
 
@@ -1590,7 +1657,9 @@ def test_boton_borrar_historial_cancelar_no_borra(cfg):
     )
     responder_callback(con, cfg, f"borrar_historial:{entrada_id}")
 
-    respuesta = responder_callback(con, cfg, "cancelar_borrar_historial")
+    respuesta = responder_callback(
+        con, cfg, f"cancelar_borrar_historial:{entrada_id}"
+    )
     entradas = db.listar_historial(con)
     con.close()
 
@@ -1632,3 +1701,59 @@ def test_borrar_historial_escribiendo_no_no_borra(cfg):
 
     assert respuesta == "No la he borrado. No se ha borrado nada."
     assert len(entradas) == 1
+
+
+def test_borrar_tension_encuentra_tomas_mas_alla_de_las_10_ultimas(cfg):
+    con = db.conectar(cfg.ruta_bd)
+    base = datetime(2026, 11, 1, 9, 0)
+    for numero in range(11):
+        db.guardar_tension(
+            con,
+            Tension(
+                fecha_hora=base.replace(day=1 + numero),
+                alta=120 + numero,
+                baja=80,
+            ),
+        )
+
+    respuesta = responder(
+        con, cfg, "/borrar-tension 11", ahora=datetime(2026, 12, 17, 10, 0)
+    )
+    assert "Vas a borrar esta toma de tensión:" in respuesta
+    responder(con, cfg, "sí")
+    tomas = db.listar_tensiones(con, limite=None)
+    con.close()
+
+    assert len(tomas) == 10
+    assert all(toma.alta != 120 for toma in tomas)
+
+
+def test_tension_con_fecha_sin_hora_avisa_del_formato(cfg):
+    con = db.conectar(cfg.ruta_bd)
+    respuesta = responder(con, cfg, "/tension 130 85 14/11/2026")
+    con.close()
+
+    assert "No he entendido la fecha o la hora." in respuesta
+    assert "14/11/2026 8:30" in respuesta
+
+
+def test_frase_natural_que_empieza_por_anadir_llega_a_la_ia(cfg, monkeypatch):
+    activar_ia(cfg)
+    recibidas = []
+
+    def extraer(texto, cfg, ahora=None, imagen=None):
+        recibidas.append(texto)
+        return propuesta_de_ejemplo()
+
+    monkeypatch.setattr("acompanante.conversacion.extraer_cita", extraer)
+    con = db.conectar(cfg.ruta_bd)
+    respuesta = responder(
+        con,
+        cfg,
+        "añadir una analítica el 12 de noviembre a las 8:30",
+        ahora=datetime(2026, 11, 11, 10, 0),
+    )
+    con.close()
+
+    assert recibidas == ["añadir una analítica el 12 de noviembre a las 8:30"]
+    assert "He entendido esta cita:" in respuesta

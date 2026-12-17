@@ -364,3 +364,12 @@ def test_borrar_entrada_historial_la_quita_de_la_lista(cfg):
     db.borrar_entrada_historial(con, entrada_id)
 
     assert db.listar_historial(con) == []
+
+
+def test_guardar_y_leer_estado():
+    con = db.conectar(":memory:")
+    assert db.obtener_estado(con, "telegram_offset") is None
+    db.guardar_estado(con, "telegram_offset", "11")
+    db.guardar_estado(con, "telegram_offset", "12")
+    assert db.obtener_estado(con, "telegram_offset") == "12"
+    con.close()

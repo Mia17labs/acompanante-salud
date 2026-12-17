@@ -6,6 +6,7 @@ import json
 import sqlite3
 from datetime import date, datetime
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 from acompanante.modelos import Cita, EntradaHistorial, Medicacion, Tarea, Tension
 from acompanante.textos import DIAS
@@ -72,7 +73,16 @@ CREATE TABLE IF NOT EXISTS historial (
     fecha       TEXT NOT NULL,              -- 'AAAA-MM-DD'
     creada_en   TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS estado (
+    clave TEXT PRIMARY KEY,
+    valor TEXT NOT NULL
+);
 """
+
+
+def _ahora_local() -> datetime:
+    return datetime.now(ZoneInfo("Europe/Madrid")).replace(tzinfo=None)
 
 
 def conectar(ruta: str | Path) -> sqlite3.Connection:
@@ -110,7 +120,7 @@ def guardar_cita(con: sqlite3.Connection, cita: Cita) -> int:
             cita.lugar,
             json.dumps(cita.preparacion, ensure_ascii=False),
             cita.notas,
-            datetime.now().strftime(FORMATO),
+            _ahora_local().strftime(FORMATO),
         ),
     )
     con.commit()
@@ -199,7 +209,7 @@ def guardar_tarea(con: sqlite3.Connection, tarea: Tarea) -> int:
             ",".join(DIAS[dia] for dia in tarea.dias),
             tarea.hora.strftime("%H:%M"),
             1 if tarea.activa else 0,
-            datetime.now().strftime(FORMATO),
+            _ahora_local().strftime(FORMATO),
         ),
     )
     con.commit()
@@ -266,7 +276,7 @@ def guardar_tension(con: sqlite3.Connection, tension: Tension) -> int:
             tension.baja,
             tension.pulso,
             tension.nota,
-            datetime.now().strftime(FORMATO),
+            _ahora_local().strftime(FORMATO),
         ),
     )
     con.commit()
@@ -299,12 +309,20 @@ def actualizar_tension(con: sqlite3.Connection, tension: Tension) -> None:
     con.commit()
 
 
-def listar_tensiones(con: sqlite3.Connection, limite: int = 10) -> list[Tension]:
-    """Las últimas tomas, de la más reciente a la más antigua."""
-    filas = con.execute(
-        "SELECT * FROM tensiones ORDER BY fecha_hora DESC, id DESC LIMIT ?",
-        (limite,),
-    ).fetchall()
+def listar_tensiones(con: sqlite3.Connection, limite: int | None = 10) -> list[Tension]:
+    """Las últimas tomas, de la más reciente a la más antigua.
+
+    Con limite=None devuelve todas.
+    """
+    if limite is None:
+        filas = con.execute(
+            "SELECT * FROM tensiones ORDER BY fecha_hora DESC, id DESC"
+        ).fetchall()
+    else:
+        filas = con.execute(
+            "SELECT * FROM tensiones ORDER BY fecha_hora DESC, id DESC LIMIT ?",
+            (limite,),
+        ).fetchall()
     return [_fila_a_tension(fila) for fila in filas]
 
 
@@ -332,7 +350,7 @@ def guardar_medicacion(con: sqlite3.Connection, medicacion: Medicacion) -> int:
             medicacion.dosis,
             medicacion.pauta,
             1 if medicacion.activa else 0,
-            datetime.now().strftime(FORMATO),
+            _ahora_local().strftime(FORMATO),
         ),
     )
     con.commit()
@@ -395,7 +413,7 @@ def guardar_entrada_historial(con: sqlite3.Connection, entrada: EntradaHistorial
         (
             entrada.descripcion,
             entrada.fecha.strftime("%Y-%m-%d"),
-            datetime.now().strftime(FORMATO),
+            _ahora_local().strftime(FORMATO),
         ),
     )
     con.commit()
@@ -435,3 +453,20 @@ def actualizar_entrada_historial(
 def borrar_entrada_historial(con: sqlite3.Connection, entrada_id: int) -> None:
     con.execute("DELETE FROM historial WHERE id = ?", (entrada_id,))
     con.commit()
+
+
+def guardar_estado(con: sqlite3.Connection, clave: str, valor: str) -> None:
+    """Guarda un dato interno de la aplicación, como el offset de Telegram."""
+    con.execute(
+        "INSERT INTO estado (clave, valor) VALUES (?, ?)"
+        " ON CONFLICT(clave) DO UPDATE SET valor = excluded.valor",
+        (clave, str(valor)),
+    )
+    con.commit()
+
+
+def obtener_estado(con: sqlite3.Connection, clave: str) -> str | None:
+    fila = con.execute("SELECT valor FROM estado WHERE clave = ?", (clave,)).fetchone()
+    if fila is None:
+        return None
+    return fila["valor"]

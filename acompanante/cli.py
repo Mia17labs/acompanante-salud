@@ -277,9 +277,12 @@ def orden_vigilar(args, cfg: Config) -> int:
                         _revisar_avisos_una_vez(con, cfg)
                         ultima_revision = ahora
                     try:
+                        guardado = db.obtener_estado(con, "telegram_offset")
+                        if guardado is not None:
+                            offset = int(guardado)
                         offset = atender_mensajes(con, cfg, offset)
                     except ErrorDeEnvio as error:
-                        print(f"No se han podido leer los mensajes: {error}")
+                        print(f"No se han podido atender los mensajes: {error}")
                         pausa = 5
                 else:
                     _revisar_avisos_una_vez(con, cfg)
@@ -456,11 +459,11 @@ def crear_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None, cfg: Config | None = None) -> int:
-    if cfg is None:
-        cargar_env()
-        cfg = leer_config()
     args = crear_parser().parse_args(argv)
     try:
+        if cfg is None:
+            cargar_env()
+            cfg = leer_config()
         return args.funcion(args, cfg)
     except (ValueError, ErrorDeEnvio) as error:
         print(f"Error: {error}")

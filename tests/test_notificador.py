@@ -181,7 +181,10 @@ def test_leer_mensajes_sin_texto_no_rompe():
         ],
     }
     mensajes = leer_mensajes("123:ABC", abrir=abridor(respuesta, []))
-    assert mensajes == [{"update_id": 12, "chat_id": "999", "texto": "", "foto": ""}]
+    assert mensajes == [
+        {"update_id": 12, "chat_id": "999", "texto": "", "foto": ""},
+        {"update_id": 13, "chat_id": "", "texto": "", "foto": ""},
+    ]
 
 
 def test_leer_mensajes_error_se_explica():
@@ -314,3 +317,18 @@ def test_registrar_comandos_telegram_fallo_silencioso():
 def test_registrar_comandos_telegram_sin_token():
     ok = registrar_comandos_telegram("")
     assert ok is False
+
+
+def test_telegram_parte_mensajes_muy_largos():
+    peticiones = []
+    texto = "\n".join(f"Línea {numero}: " + ("x" * 80) for numero in range(70))
+    n = NotificadorTelegram("123:ABC", "999", abrir=abridor({"ok": True}, peticiones))
+    n.enviar(texto)
+
+    textos = [
+        urllib.parse.parse_qs(peticion.data.decode())["text"][0]
+        for peticion in peticiones
+    ]
+    assert len(textos) > 1
+    assert all(len(parte) <= 4000 for parte in textos)
+    assert "\n".join(textos) == texto

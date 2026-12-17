@@ -572,3 +572,12 @@ def test_citas_ordena_por_fecha_y_hora(cfg, capsys, monkeypatch):
     assert "Otro día" in lineas[0]
     assert "Temprano" in lineas[1]
     assert "Tarde" in lineas[2]
+
+
+def test_configuracion_mala_avisa_sin_traceback(monkeypatch, capsys, tmp_path):
+    monkeypatch.setenv("DIAS_ANTES", "abc")
+    monkeypatch.setenv("RUTA_BD", str(tmp_path / "prueba.db"))
+    assert main(["citas"]) == 1
+    salida = capsys.readouterr().out
+    assert "Error: DIAS_ANTES tiene que ser un número entero" in salida
+    assert "Traceback" not in salida

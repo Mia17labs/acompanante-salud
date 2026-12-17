@@ -22,6 +22,35 @@ class NotificadorConsola:
         print("-" * 40)
 
 
+MAX_TEXTO_TELEGRAM = 4000
+
+
+def partir_texto(texto: str, maximo: int = MAX_TEXTO_TELEGRAM) -> list[str]:
+    """Parte un texto largo en trozos que Telegram acepte, por líneas si se puede."""
+    if len(texto) <= maximo:
+        return [texto]
+    partes: list[str] = []
+    actual = ""
+    for linea in texto.splitlines():
+        while len(linea) > maximo:
+            if actual:
+                partes.append(actual)
+                actual = ""
+            partes.append(linea[:maximo])
+            linea = linea[maximo:]
+        if not linea:
+            continue
+        candidato = f"{actual}\n{linea}" if actual else linea
+        if len(candidato) <= maximo:
+            actual = candidato
+        else:
+            partes.append(actual)
+            actual = linea
+    if actual:
+        partes.append(actual)
+    return partes or [""]
+
+
 class NotificadorTelegram:
     """Manda el aviso como mensaje de Telegram con la API oficial de bots (gratis)."""
 
@@ -38,20 +67,24 @@ class NotificadorTelegram:
         self._abrir = abrir
 
     def enviar(self, texto: str, botones=None) -> None:
-        datos = {"chat_id": self.chat_id, "text": texto}
-        if botones:
-            datos["reply_markup"] = json.dumps({"inline_keyboard": botones})
-        cuerpo_datos = urllib.parse.urlencode(datos).encode()
-        peticion = urllib.request.Request(
-            self.URL.format(token=self.token), data=cuerpo_datos, method="POST"
-        )
-        try:
-            with self._abrir(peticion, timeout=20) as respuesta:
-                cuerpo = json.loads(respuesta.read().decode("utf-8"))
-        except Exception as error:  # red caída, token mal puesto...
-            raise ErrorDeEnvio(f"Telegram no ha aceptado el mensaje: {error}") from error
-        if not cuerpo.get("ok"):
-            raise ErrorDeEnvio(f"Telegram no ha aceptado el mensaje: {cuerpo.get('description', cuerpo)}")
+        partes = partir_texto(texto)
+        for posicion, parte in enumerate(partes):
+            datos = {"chat_id": self.chat_id, "text": parte}
+            if botones and posicion == len(partes) - 1:
+                datos["reply_markup"] = json.dumps({"inline_keyboard": botones})
+            cuerpo_datos = urllib.parse.urlencode(datos).encode()
+            peticion = urllib.request.Request(
+                self.URL.format(token=self.token), data=cuerpo_datos, method="POST"
+            )
+            try:
+                with self._abrir(peticion, timeout=20) as respuesta:
+                    cuerpo = json.loads(respuesta.read().decode("utf-8"))
+            except Exception as error:  # red caída, token mal puesto...
+                raise ErrorDeEnvio(f"Telegram no ha aceptado el mensaje: {error}") from error
+            if not cuerpo.get("ok"):
+                raise ErrorDeEnvio(
+                    f"Telegram no ha aceptado el mensaje: {cuerpo.get('description', cuerpo)}"
+                )
 
 
 def contestar_callback(token: str, callback_id: str, texto: str = "", abrir=None) -> None:
@@ -172,6 +205,9 @@ def leer_mensajes(token: str, offset: int | None = None, timeout: int = 30, abri
             if chat_id is None:
                 chat_id = (callback.get("from") or {}).get("id")
             if chat_id is None:
+                mensajes.append(
+                    {"update_id": numero, "chat_id": "", "texto": "", "foto": ""}
+                )
                 continue
             mensajes.append(
                 {
@@ -188,6 +224,9 @@ def leer_mensajes(token: str, offset: int | None = None, timeout: int = 30, abri
         mensaje = actualizacion.get("message") or {}
         chat = mensaje.get("chat") or {}
         if chat.get("id") is None:
+            mensajes.append(
+                {"update_id": numero, "chat_id": "", "texto": "", "foto": ""}
+            )
             continue
         fotos = mensaje.get("photo") or []
         foto = fotos[-1].get("file_id") if fotos else ""

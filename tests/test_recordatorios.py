@@ -53,6 +53,30 @@ def test_sin_ayunas_no_hay_momento_la_noche_antes():
     assert "vispera" not in momentos_de_aviso(vacuna(), CFG)
 
 
+def test_analitica_con_la_plantilla_por_defecto_no_tiene_aviso_de_ayunas():
+    from acompanante.plantillas import preparacion_sugerida
+
+    cita = Cita(
+        id=3,
+        titulo="Analítica",
+        tipo="analitica",
+        fecha_hora=datetime(2026, 11, 12, 8, 30),
+        preparacion=preparacion_sugerida("analitica"),
+    )
+    assert "vispera" not in momentos_de_aviso(cita, CFG)
+
+
+def test_ayunas_negado_no_tiene_aviso_de_ayunas():
+    cita = Cita(
+        id=4,
+        titulo="Analítica",
+        tipo="analitica",
+        fecha_hora=datetime(2026, 11, 12, 8, 30),
+        preparacion=["No hace falta ir en ayunas"],
+    )
+    assert "vispera" not in momentos_de_aviso(cita, CFG)
+
+
 def test_cita_muy_temprano_avisa_una_hora_antes():
     m = momentos_de_aviso(analitica(hora=7, minuto=45), CFG)
     assert m["dia"] == datetime(2026, 11, 12, 6, 45)

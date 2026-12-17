@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+from acompanante import db
 from acompanante.config import Config
 from acompanante.conversacion import (
-    NO_LEIDO_PAPEL,
+    FOTO_NO_SOPORTADA,
     debe_responder,
     responder,
     responder_callback,
@@ -13,7 +14,6 @@ from acompanante.notificador import (
     ErrorDeEnvio,
     NotificadorTelegram,
     contestar_callback,
-    descargar_foto,
     leer_mensajes,
 )
 
@@ -21,15 +21,15 @@ from acompanante.notificador import (
 def atender_mensajes(con, cfg: Config, offset: int | None = None, abrir=None) -> int | None:
     """Lee los mensajes nuevos y contesta solo al chat autorizado.
 
-    Si llega una foto, la descarga y se la pasa a la aplicación para que intente
-    leer el papel de la cita. Si llega un botón pulsado, lo atiende la aplicación.
-    Devuelve el número desde el que hay que preguntar la próxima vez, para no
-    repetir los mensajes que ya se han leído.
+    Si llega una foto, avisa de que todavía no se leen papeles.
+    Si llega un botón pulsado, lo atiende la aplicación.
+    Guarda el offset antes de contestar para no repetir una acción si falla el envío.
     """
     mensajes = leer_mensajes(cfg.telegram_token, offset=offset, abrir=abrir)
     for mensaje in mensajes:
         offset = mensaje["update_id"] + 1
         if not debe_responder(mensaje["chat_id"], cfg):
+            db.guardar_estado(con, "telegram_offset", str(offset))
             continue
 
         if mensaje.get("callback_data"):
@@ -45,21 +45,14 @@ def atender_mensajes(con, cfg: Config, offset: int | None = None, abrir=None) ->
             respuesta = responder_callback(
                 con, cfg, mensaje["callback_data"], chat_id=mensaje["chat_id"]
             )
+        elif mensaje.get("foto"):
+            respuesta = FOTO_NO_SOPORTADA
         else:
-            imagen = None
-            respuesta = None
-            if mensaje.get("foto"):
-                try:
-                    imagen = descargar_foto(
-                        cfg.telegram_token, mensaje["foto"], abrir=abrir
-                    )
-                except ErrorDeEnvio:
-                    respuesta = NO_LEIDO_PAPEL
-            if respuesta is None:
-                respuesta = responder(
-                    con, cfg, mensaje["texto"], chat_id=mensaje["chat_id"], imagen=imagen
-                )
+            respuesta = responder(
+                con, cfg, mensaje["texto"], chat_id=mensaje["chat_id"]
+            )
 
+        db.guardar_estado(con, "telegram_offset", str(offset))
         notificador = NotificadorTelegram(
             cfg.telegram_token, str(mensaje["chat_id"])
         )

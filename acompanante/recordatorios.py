@@ -17,6 +17,7 @@ Reglas de la etapa 1:
 from __future__ import annotations
 
 import sqlite3
+import unicodedata
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
 from typing import Callable
@@ -43,9 +44,46 @@ class AvisoTarea:
     texto: str
 
 
+_NO_AYUNAS = (
+    "no hace falta",
+    "no es necesario",
+    "no hay que",
+    "no debes",
+    "no vayas",
+    "sin necesidad",
+    "si te lo",
+    "si lo",
+    "si el medico",
+    "si tu medico",
+    "si lo dice",
+    "solo si",
+    "pregunta",
+    "consulta",
+    "en caso de",
+    "salvo que",
+)
+
+
+def _sin_tildes(texto: str) -> str:
+    return "".join(
+        letra
+        for letra in unicodedata.normalize("NFD", texto)
+        if unicodedata.category(letra) != "Mn"
+    )
+
+
+def _paso_pide_ayunas(paso: str) -> bool:
+    texto = _sin_tildes(paso.lower())
+    if "ayunas" not in texto:
+        return False
+    if any(marca in texto for marca in _NO_AYUNAS):
+        return False
+    return " no " not in f" {texto} "
+
+
 def necesita_ayunas(cita: Cita) -> bool:
-    """Mira si algún paso de preparación menciona el ayuno."""
-    return any("ayunas" in paso.lower() for paso in cita.preparacion)
+    """Mira si algún paso pide ayunas de verdad, no una condición ni una negación."""
+    return any(_paso_pide_ayunas(paso) for paso in cita.preparacion)
 
 
 def momentos_de_aviso(cita: Cita, cfg: Config) -> dict[str, datetime]:
