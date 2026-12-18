@@ -3,7 +3,7 @@ from datetime import date, datetime, time
 import pytest
 
 from acompanante import db
-from acompanante.config import Config
+from acompanante.config import Config, leer_config
 from acompanante.modelos import Cita, Tarea
 from acompanante.recordatorios import (
     avisos_pendientes,
@@ -53,7 +53,7 @@ def test_sin_ayunas_no_hay_momento_la_noche_antes():
     assert "vispera" not in momentos_de_aviso(vacuna(), CFG)
 
 
-def test_analitica_con_la_plantilla_por_defecto_no_tiene_aviso_de_ayunas():
+def test_analitica_con_la_plantilla_por_defecto_reproduce_su_preparacion():
     from acompanante.plantillas import preparacion_sugerida
 
     cita = Cita(
@@ -63,18 +63,47 @@ def test_analitica_con_la_plantilla_por_defecto_no_tiene_aviso_de_ayunas():
         fecha_hora=datetime(2026, 11, 12, 8, 30),
         preparacion=preparacion_sugerida("analitica"),
     )
-    assert "vispera" not in momentos_de_aviso(cita, CFG)
+    assert "vispera" in momentos_de_aviso(cita, CFG)
+    texto = texto_aviso(cita, datetime(2026, 11, 11, 21, 0), "vispera")
+    assert "1. Ve en ayunas si te lo han indicado." in texto
+    assert "No comas nada más hasta después de la cita." not in texto
 
 
-def test_ayunas_negado_no_tiene_aviso_de_ayunas():
+def test_vispera_con_ayunas_a_la_consulta_mantiene_aviso():
     cita = Cita(
-        id=4,
+        id=3,
         titulo="Analítica",
         tipo="analitica",
         fecha_hora=datetime(2026, 11, 12, 8, 30),
-        preparacion=["No hace falta ir en ayunas"],
+        preparacion=["Acudir en ayunas a la consulta."],
     )
-    assert "vispera" not in momentos_de_aviso(cita, CFG)
+    assert "vispera" in momentos_de_aviso(cita, CFG)
+    texto = texto_aviso(cita, datetime(2026, 11, 11, 21, 0), "vispera")
+    assert "1. Acudir en ayunas a la consulta." in texto
+    assert "No comas nada más hasta después de la cita." not in texto
+
+
+def test_vispera_solo_reproduce_la_preparacion_anotada():
+    for paso in ("Ayunas: no.", "¿Tengo que ir en ayunas?"):
+        cita = Cita(
+            id=4,
+            titulo="Analítica",
+            tipo="analitica",
+            fecha_hora=datetime(2026, 11, 12, 8, 30),
+            preparacion=[paso],
+        )
+        assert "vispera" in momentos_de_aviso(cita, CFG)
+        texto = texto_aviso(cita, datetime(2026, 11, 11, 21, 0), "vispera")
+        assert "No comas nada más hasta después de la cita." not in texto
+        assert f"1. {paso.rstrip('.')}." in texto
+
+
+@pytest.mark.parametrize("hora", ["8.30", "8:30"])
+def test_configuracion_hora_aviso_dia_programa_a_su_hora(hora):
+    cfg = leer_config({"HORA_AVISO_DIA": hora})
+    assert cfg.hora_aviso_dia == hora
+    momentos = momentos_de_aviso(analitica(hora=12, minuto=0), cfg)
+    assert momentos["dia"] == datetime(2026, 11, 12, 8, 30)
 
 
 def test_cita_muy_temprano_avisa_una_hora_antes():
@@ -99,7 +128,7 @@ def test_aviso_vispera_con_ayunas_cuando_toca():
     assert avisos[0].tipo == "vispera"
     texto = avisos[0].texto
     assert "Mañana, jueves 12 de noviembre, a las 8:30: Analítica de sangre." in texto
-    assert "No comas nada más hasta después de la cita." in texto
+    assert "No comas nada más hasta después de la cita." not in texto
     assert "Deja preparado:" in texto
     assert "1. Ve en ayunas." in texto
 
@@ -198,7 +227,8 @@ def test_enviar_aviso_vispera_no_repite(cfg):
     assert len(enviar_avisos(con, buzon, momento, cfg)) == 1
     assert len(enviar_avisos(con, buzon, momento, cfg)) == 0
     assert len(buzon.mensajes) == 1
-    assert "No comas nada más hasta después de la cita." in buzon.mensajes[0]
+    assert "No comas nada más hasta después de la cita." not in buzon.mensajes[0]
+    assert "1. Ve en ayunas." in buzon.mensajes[0]
 
 
 def test_simular_no_apunta_nada(cfg):

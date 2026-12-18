@@ -8,6 +8,8 @@ from acompanante.conversacion import (
     ANADIR_PIDE_FECHA,
     ANADIR_PIDE_LUGAR,
     ANADIR_PIDE_TITULO,
+    BOTON_CADUCADO,
+    CAMBIO_SIN_CONFIRMAR,
     FALTAN_DATOS,
     HISTORIAL_CABECERA,
     HISTORIAL_PIDE_DESCRIPCION,
@@ -33,35 +35,48 @@ from acompanante.ia import IANoDisponible
 from acompanante.modelos import Cita, EntradaHistorial, Medicacion, Tension
 
 
+def _limpiar_estado_conversacion():
+    conversacion._pendientes.clear()
+    conversacion._solicitudes_borrado.clear()
+    conversacion._referencias_borrado_usadas.clear()
+    conversacion._cambios_pendientes.clear()
+    conversacion._cambios_por_boton.clear()
+    conversacion._modificaciones_tension.clear()
+    conversacion._pasos_anadir.clear()
+    conversacion._pasos_medicacion.clear()
+    conversacion._pasos_historial.clear()
+    conversacion._modificaciones_medicacion.clear()
+    conversacion._modificaciones_historial.clear()
+
+
 @pytest.fixture(autouse=True)
 def limpiar_citas_pendientes():
-    conversacion._pendientes.clear()
-    conversacion._borrados_pendientes.clear()
-    conversacion._cambios_pendientes.clear()
-    conversacion._tensiones_pendientes.clear()
-    conversacion._cambios_por_boton.clear()
-    conversacion._modificaciones_tension.clear()
-    conversacion._pasos_anadir.clear()
-    conversacion._pasos_medicacion.clear()
-    conversacion._pasos_historial.clear()
-    conversacion._medicaciones_pendientes.clear()
-    conversacion._historial_pendientes.clear()
-    conversacion._modificaciones_medicacion.clear()
-    conversacion._modificaciones_historial.clear()
+    _limpiar_estado_conversacion()
     yield
-    conversacion._pendientes.clear()
-    conversacion._borrados_pendientes.clear()
-    conversacion._cambios_pendientes.clear()
-    conversacion._tensiones_pendientes.clear()
-    conversacion._cambios_por_boton.clear()
-    conversacion._modificaciones_tension.clear()
-    conversacion._pasos_anadir.clear()
-    conversacion._pasos_medicacion.clear()
-    conversacion._pasos_historial.clear()
-    conversacion._medicaciones_pendientes.clear()
-    conversacion._historial_pendientes.clear()
-    conversacion._modificaciones_medicacion.clear()
-    conversacion._modificaciones_historial.clear()
+    _limpiar_estado_conversacion()
+
+
+def datos_boton(respuesta, texto):
+    """Devuelve el callback_data del botón con ese texto."""
+    for fila in respuesta.botones:
+        for boton in fila:
+            if boton["text"] == texto:
+                return boton["callback_data"]
+    raise AssertionError(f"No está el botón {texto!r}")
+
+
+def comprobar_botones_borrado(respuesta, tipo):
+    si = datos_boton(respuesta, "Sí")
+    no = datos_boton(respuesta, "No")
+    assert si.startswith(f"confirmar_borrar_{tipo}:")
+    assert no.startswith(f"cancelar_borrar_{tipo}:")
+    assert si.split(":", 1)[1] == no.split(":", 1)[1]
+    assert all(len(dato.encode("utf-8")) <= 64 for dato in (si, no))
+    return si, no
+
+
+def momento_borrado(minuto=0):
+    return datetime(2026, 11, 9, 9, minuto)
 
 
 def propuesta_de_ejemplo():
@@ -763,6 +778,24 @@ def test_boton_cambiar_pide_la_fecha_y_confirma_antes_de_cambiar(cfg):
     assert citas[0].titulo == "Analítica"
 
 
+@pytest.mark.parametrize(
+    "frase", ["Sí, pero a las once", "Sí, confirmo", "¿Y a las 10:00?"]
+)
+def test_boton_cambiar_no_se_aplica_si_hay_correccion_o_duda(cfg, frase):
+    con, cita = guardar_cita_de_ejemplo(cfg)
+    responder_callback(con, cfg, f"cambiar:{cita.id}", ahora=momento_borrado())
+    propuesta = responder(con, cfg, "13/11/2026 9:45", ahora=momento_borrado())
+    assert "Quedará así:" in propuesta
+    respuesta = responder(con, cfg, frase, ahora=momento_borrado(1))
+    despues = db.obtener_cita(con, cita.id)
+    # Aunque después escriba "sí", el cambio antiguo ya no se aplica.
+    responder(con, cfg, "sí", ahora=momento_borrado(2))
+    final = db.obtener_cita(con, cita.id)
+    con.close()
+    assert respuesta == CAMBIO_SIN_CONFIRMAR
+    assert despues.fecha_hora == final.fecha_hora == datetime(2026, 11, 12, 8, 30)
+
+
 def test_boton_cambiar_cancelar_no_cambia_la_cita(cfg):
     con, cita = guardar_cita_de_ejemplo(cfg)
     responder_callback(con, cfg, f"cambiar:{cita.id}")
@@ -802,29 +835,21 @@ def test_boton_cambiar_con_fecha_mal_la_vuelve_a_pedir(cfg):
 
 def test_boton_borrar_cita_pide_confirmacion_y_borra(cfg):
     con, cita = guardar_cita_de_ejemplo(cfg)
-
     respuesta = responder_callback(con, cfg, f"borrar_cita:{cita.id}")
     assert "Vas a borrar esta cita:" in respuesta
-    assert respuesta.botones == [
-        [
-            {"text": "Sí", "callback_data": f"confirmar_borrar_citas:{cita.id}"},
-            {"text": "No", "callback_data": f"cancelar_borrar_citas:{cita.id}"},
-        ]
-    ]
-
-    respuesta = responder_callback(con, cfg, f"confirmar_borrar_citas:{cita.id}")
+    confirmar, _ = comprobar_botones_borrado(respuesta, "citas")
+    respuesta = responder_callback(con, cfg, confirmar)
+    assert responder_callback(con, cfg, confirmar) == BOTON_CADUCADO
     citas = db.listar_citas(con)
     con.close()
-
-    assert respuesta == "Cita borrada."
-    assert citas == []
+    assert respuesta == "Cita borrada." and citas == []
 
 
 def test_boton_borrar_cita_cancelar_no_borra(cfg):
     con, cita = guardar_cita_de_ejemplo(cfg)
-    responder_callback(con, cfg, f"borrar_cita:{cita.id}")
+    propuesta = responder_callback(con, cfg, f"borrar_cita:{cita.id}")
 
-    respuesta = responder_callback(con, cfg, f"cancelar_borrar_citas:{cita.id}")
+    respuesta = responder_callback(con, cfg, datos_boton(propuesta, "No"))
     citas = db.listar_citas(con)
     con.close()
 
@@ -839,37 +864,150 @@ def test_boton_borrar_antiguo_no_borra_otra_cita(cfg):
     db.guardar_cita(con, cita_a)
     db.guardar_cita(con, cita_b)
 
-    responder_callback(con, cfg, f"borrar_cita:{cita_a.id}")
+    propuesta_a = responder_callback(con, cfg, f"borrar_cita:{cita_a.id}")
     responder_callback(con, cfg, f"borrar_cita:{cita_b.id}")
     # Se pulsa el "Sí" del mensaje de A cuando el pendiente ya es B.
-    respuesta = responder_callback(con, cfg, f"confirmar_borrar_citas:{cita_a.id}")
+    respuesta = responder_callback(con, cfg, datos_boton(propuesta_a, "Sí"))
     quedan = db.listar_citas(con)
     con.close()
 
-    assert respuesta == "Ese botón ya no vale. Escribe /ayuda para ver lo que sé hacer."
+    assert respuesta == BOTON_CADUCADO
     assert [cita.titulo for cita in quedan] == ["Cita A", "Cita B"]
+
+
+def test_boton_borrar_cita_caduca_a_los_15_minutos(cfg):
+    con, cita = guardar_cita_de_ejemplo(cfg)
+    propuesta = responder_callback(
+        con, cfg, f"borrar_cita:{cita.id}", ahora=momento_borrado()
+    )
+    respuesta = responder_callback(
+        con, cfg, datos_boton(propuesta, "Sí"), ahora=momento_borrado(15)
+    )
+    citas = db.listar_citas(con)
+    con.close()
+    assert respuesta == BOTON_CADUCADO and len(citas) == 1
+
+
+def test_boton_borrar_cita_no_borra_si_cambio_despues(cfg):
+    con, cita = guardar_cita_de_ejemplo(cfg)
+    propuesta = responder_callback(
+        con, cfg, f"borrar_cita:{cita.id}", ahora=momento_borrado()
+    )
+    actual = db.obtener_cita(con, cita.id)
+    actual.fecha_hora = datetime(2026, 11, 13, 9, 45)
+    db.actualizar_cita(con, actual)
+    respuesta = responder_callback(
+        con, cfg, datos_boton(propuesta, "Sí"), ahora=momento_borrado(1)
+    )
+    citas = db.listar_citas(con)
+    con.close()
+    assert respuesta == BOTON_CADUCADO
+    assert len(citas) == 1 and citas[0].fecha_hora == datetime(2026, 11, 13, 9, 45)
+
+
+def test_borrar_varias_citas_no_borra_si_falta_una_seleccionada(cfg):
+    con, primera = guardar_cita_de_ejemplo(cfg)
+    segunda = Cita(titulo="Dentista", fecha_hora=datetime(2026, 11, 14, 10, 0))
+    db.guardar_cita(con, segunda)
+    propuesta = responder(
+        con, cfg, f"/borrar {primera.id} {segunda.id}", ahora=momento_borrado()
+    )
+    db.borrar_cita(con, segunda.id)
+    respuesta = responder_callback(
+        con, cfg, datos_boton(propuesta, "Sí"), ahora=momento_borrado(1)
+    )
+    citas = db.listar_citas(con)
+    con.close()
+    assert respuesta == BOTON_CADUCADO
+    assert [cita.titulo for cita in citas] == ["Analítica"]
+
+
+def test_confirmar_borrado_escribiendo_si_caduca(cfg):
+    con, cita = guardar_cita_de_ejemplo(cfg)
+    responder(con, cfg, f"/borrar {cita.id}", ahora=momento_borrado())
+    respuesta = responder(con, cfg, "sí", ahora=momento_borrado(15))
+    citas = db.listar_citas(con)
+    con.close()
+    assert respuesta == BOTON_CADUCADO and len(citas) == 1
+
+
+def test_borrar_20_citas_botones_caben_en_telegram(cfg):
+    con = db.conectar(cfg.ruta_bd)
+    for numero in range(1, 21):
+        db.guardar_cita(
+            con, Cita(titulo=f"Cita {numero}", fecha_hora=datetime(2026, 11, numero, 9, 0))
+        )
+    numeros = " ".join(str(numero) for numero in range(1, 21))
+    propuesta = responder(con, cfg, f"/borrar {numeros}", ahora=momento_borrado())
+    confirmar, _ = comprobar_botones_borrado(propuesta, "citas")
+    respuesta = responder_callback(con, cfg, confirmar, ahora=momento_borrado(1))
+    quedan = db.listar_citas(con)
+    con.close()
+    assert respuesta == "Citas borradas." and quedan == []
+
+
+def test_boton_borrar_antiguo_no_borra_cita_modificada_ni_cancela_nueva_peticion(cfg):
+    con, cita = guardar_cita_de_ejemplo(cfg)
+    primera = responder_callback(
+        con, cfg, f"borrar_cita:{cita.id}", ahora=momento_borrado()
+    )
+    primer_si, primer_no = comprobar_botones_borrado(primera, "citas")
+    cancelada = responder_callback(con, cfg, primer_no, ahora=momento_borrado(1))
+    assert cancelada == "No la he borrado. No se ha borrado nada."
+    assert len(db.listar_citas(con)) == 1
+    responder(
+        con, cfg, f"/cambiar {cita.id} 13/11/2026 9:45", ahora=momento_borrado(2)
+    )
+    responder(con, cfg, "sí", ahora=momento_borrado(3))
+    assert db.obtener_cita(con, cita.id).fecha_hora == datetime(2026, 11, 13, 9, 45)
+    segunda = responder_callback(
+        con, cfg, f"borrar_cita:{cita.id}", ahora=momento_borrado(4)
+    )
+    segundo_si, segundo_no = comprobar_botones_borrado(segunda, "citas")
+    assert segundo_si != primer_si and segundo_no != primer_no
+    # El botón "Sí" antiguo no borra la cita ya modificada.
+    assert responder_callback(con, cfg, primer_si, ahora=momento_borrado(5)) == BOTON_CADUCADO
+    assert db.obtener_cita(con, cita.id).fecha_hora == datetime(2026, 11, 13, 9, 45)
+    # El botón "No" antiguo no cancela la petición nueva.
+    assert responder_callback(con, cfg, primer_no, ahora=momento_borrado(6)) == BOTON_CADUCADO
+    assert len(db.listar_citas(con)) == 1
+    assert (
+        responder_callback(con, cfg, segundo_si, ahora=momento_borrado(7))
+        == "Cita borrada."
+    )
+    quedan = db.listar_citas(con)
+    con.close()
+    assert quedan == []
 
 
 def test_boton_borrar_tension_pide_confirmacion_y_borra(cfg):
     con = guardar_tensiones_de_ejemplo(cfg)
     toma = db.listar_tensiones(con)[0]
-
     respuesta = responder_callback(con, cfg, f"borrar_tension:{toma.id}")
     assert "Vas a borrar esta toma de tensión:" in respuesta
-    assert respuesta.botones == [
-        [
-            {"text": "Sí", "callback_data": f"confirmar_borrar_tension:{toma.id}"},
-            {"text": "No", "callback_data": f"cancelar_borrar_tension:{toma.id}"},
-        ]
-    ]
-
-    respuesta = responder_callback(con, cfg, f"confirmar_borrar_tension:{toma.id}")
+    confirmar, _ = comprobar_botones_borrado(respuesta, "tension")
+    respuesta = responder_callback(con, cfg, confirmar)
     tomas = db.listar_tensiones(con)
     con.close()
-
     assert respuesta == "Toma de tensión borrada."
-    assert len(tomas) == 1
-    assert tomas[0].alta == 120
+    assert len(tomas) == 1 and tomas[0].alta == 120
+
+
+def test_boton_borrar_tension_no_borra_si_cambio_despues(cfg):
+    con = guardar_tensiones_de_ejemplo(cfg)
+    toma = db.listar_tensiones(con)[0]
+    propuesta = responder_callback(
+        con, cfg, f"borrar_tension:{toma.id}", ahora=momento_borrado()
+    )
+    actual = db.obtener_tension(con, toma.id)
+    actual.alta = 135
+    db.actualizar_tension(con, actual)
+    respuesta = responder_callback(
+        con, cfg, datos_boton(propuesta, "Sí"), ahora=momento_borrado(1)
+    )
+    tomas = db.listar_tensiones(con)
+    con.close()
+    assert respuesta == BOTON_CADUCADO and len(tomas) == 2
 
 
 def test_boton_modificar_pide_los_valores_y_la_fecha_opcional(cfg):
@@ -1438,48 +1576,44 @@ def test_boton_modificar_medicacion_permite_cambiar_cualquier_campo(cfg):
 def test_boton_borrar_medicacion_pide_confirmacion_y_borra(cfg):
     con = guardar_medicamentos_de_ejemplo(cfg)
     medicacion = db.listar_medicaciones(con)[0]
-
     respuesta = responder_callback(con, cfg, f"borrar_medicacion:{medicacion.id}")
     assert "Vas a borrar este medicamento:" in respuesta
     assert "Paracetamol: 1 comprimido, cada 8 horas" in respuesta
     assert "¿Lo borro? Responde sí o no." in respuesta
-    assert respuesta.botones == [
-        [
-            {
-                "text": "Sí",
-                "callback_data": f"confirmar_borrar_medicacion:{medicacion.id}",
-            },
-            {
-                "text": "No",
-                "callback_data": f"cancelar_borrar_medicacion:{medicacion.id}",
-            },
-        ]
-    ]
-
-    respuesta = responder_callback(
-        con, cfg, f"confirmar_borrar_medicacion:{medicacion.id}"
-    )
+    confirmar, _ = comprobar_botones_borrado(respuesta, "medicacion")
+    respuesta = responder_callback(con, cfg, confirmar)
     medicaciones = db.listar_medicaciones(con)
     con.close()
-
     assert respuesta == "Medicamento borrado."
-    assert len(medicaciones) == 1
-    assert medicaciones[0].nombre == "Ibuprofeno"
+    assert len(medicaciones) == 1 and medicaciones[0].nombre == "Ibuprofeno"
 
 
 def test_boton_borrar_medicacion_cancelar_no_borra(cfg):
     con = guardar_medicamentos_de_ejemplo(cfg)
     medicacion = db.listar_medicaciones(con)[0]
-    responder_callback(con, cfg, f"borrar_medicacion:{medicacion.id}")
+    propuesta = responder_callback(con, cfg, f"borrar_medicacion:{medicacion.id}")
+    respuesta = responder_callback(con, cfg, datos_boton(propuesta, "No"))
+    medicaciones = db.listar_medicaciones(con)
+    con.close()
+    assert respuesta == "No lo he borrado. No se ha borrado nada."
+    assert len(medicaciones) == 2
 
+
+def test_boton_borrar_medicacion_no_borra_si_cambio_despues(cfg):
+    con = guardar_medicamentos_de_ejemplo(cfg)
+    medicacion = db.listar_medicaciones(con)[0]
+    propuesta = responder_callback(
+        con, cfg, f"borrar_medicacion:{medicacion.id}", ahora=momento_borrado()
+    )
+    actual = db.obtener_medicacion(con, medicacion.id)
+    actual.dosis = "2 comprimidos"
+    db.actualizar_medicacion(con, actual)
     respuesta = responder_callback(
-        con, cfg, f"cancelar_borrar_medicacion:{medicacion.id}"
+        con, cfg, datos_boton(propuesta, "Sí"), ahora=momento_borrado(1)
     )
     medicaciones = db.listar_medicaciones(con)
     con.close()
-
-    assert respuesta == "No lo he borrado. No se ha borrado nada."
-    assert len(medicaciones) == 2
+    assert respuesta == BOTON_CADUCADO and len(medicaciones) == 2
 
 
 def test_boton_de_un_medicamento_que_ya_no_existe_avisa(cfg):
@@ -1624,30 +1758,13 @@ def test_boton_borrar_historial_pide_confirmacion_y_borra(cfg):
     entrada_id = db.guardar_entrada_historial(
         con, EntradaHistorial(descripcion="Analítica", fecha=date(2026, 11, 9))
     )
-
     respuesta = responder_callback(con, cfg, f"borrar_historial:{entrada_id}")
     assert "Vas a borrar esta entrada del historial:" in respuesta
-    assert respuesta.botones == [
-        [
-            {
-                "text": "Sí",
-                "callback_data": f"confirmar_borrar_historial:{entrada_id}",
-            },
-            {
-                "text": "No",
-                "callback_data": f"cancelar_borrar_historial:{entrada_id}",
-            },
-        ]
-    ]
-
-    respuesta = responder_callback(
-        con, cfg, f"confirmar_borrar_historial:{entrada_id}"
-    )
+    confirmar, _ = comprobar_botones_borrado(respuesta, "historial")
+    respuesta = responder_callback(con, cfg, confirmar)
     entradas = db.listar_historial(con)
     con.close()
-
-    assert respuesta == "Entrada del historial borrada."
-    assert entradas == []
+    assert respuesta == "Entrada del historial borrada." and entradas == []
 
 
 def test_boton_borrar_historial_cancelar_no_borra(cfg):
@@ -1655,16 +1772,31 @@ def test_boton_borrar_historial_cancelar_no_borra(cfg):
     entrada_id = db.guardar_entrada_historial(
         con, EntradaHistorial(descripcion="Analítica", fecha=date(2026, 11, 9))
     )
-    responder_callback(con, cfg, f"borrar_historial:{entrada_id}")
+    propuesta = responder_callback(con, cfg, f"borrar_historial:{entrada_id}")
+    respuesta = responder_callback(con, cfg, datos_boton(propuesta, "No"))
+    entradas = db.listar_historial(con)
+    con.close()
+    assert respuesta == "No la he borrado. No se ha borrado nada."
+    assert len(entradas) == 1
 
+
+def test_boton_borrar_historial_no_borra_si_cambio_despues(cfg):
+    con = db.conectar(cfg.ruta_bd)
+    entrada_id = db.guardar_entrada_historial(
+        con, EntradaHistorial(descripcion="Analítica", fecha=date(2026, 11, 9))
+    )
+    propuesta = responder_callback(
+        con, cfg, f"borrar_historial:{entrada_id}", ahora=momento_borrado()
+    )
+    actual = db.obtener_entrada_historial(con, entrada_id)
+    actual.descripcion = "Analítica de sangre"
+    db.actualizar_entrada_historial(con, actual)
     respuesta = responder_callback(
-        con, cfg, f"cancelar_borrar_historial:{entrada_id}"
+        con, cfg, datos_boton(propuesta, "Sí"), ahora=momento_borrado(1)
     )
     entradas = db.listar_historial(con)
     con.close()
-
-    assert respuesta == "No la he borrado. No se ha borrado nada."
-    assert len(entradas) == 1
+    assert respuesta == BOTON_CADUCADO and len(entradas) == 1
 
 
 def test_boton_de_una_entrada_del_historial_que_ya_no_existe_avisa(cfg):
@@ -1716,11 +1848,10 @@ def test_borrar_tension_encuentra_tomas_mas_alla_de_las_10_ultimas(cfg):
             ),
         )
 
-    respuesta = responder(
-        con, cfg, "/borrar-tension 11", ahora=datetime(2026, 12, 17, 10, 0)
-    )
+    momento = datetime(2026, 12, 17, 10, 0)
+    respuesta = responder(con, cfg, "/borrar-tension 11", ahora=momento)
     assert "Vas a borrar esta toma de tensión:" in respuesta
-    responder(con, cfg, "sí")
+    responder(con, cfg, "sí", ahora=datetime(2026, 12, 17, 10, 1))
     tomas = db.listar_tensiones(con, limite=None)
     con.close()
 

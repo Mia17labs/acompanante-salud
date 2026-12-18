@@ -5,9 +5,10 @@ from __future__ import annotations
 import os
 import re
 from dataclasses import dataclass
-from datetime import datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
+
+from acompanante.textos import parsear_hora
 
 
 def _limpiar_valor(valor: str) -> str:
@@ -78,7 +79,7 @@ def _entero(e: dict[str, str], clave: str, defecto: int, minimo: int) -> int:
 def _hora(e: dict[str, str], clave: str, defecto: str) -> str:
     texto = e.get(clave, defecto).strip()
     try:
-        datetime.strptime(texto, "%H:%M")
+        parsear_hora(texto)
     except ValueError:
         raise ValueError(
             f"{clave} tiene que ser una hora como {defecto}. Por ejemplo: 8:30"

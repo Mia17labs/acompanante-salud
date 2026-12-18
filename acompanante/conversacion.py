@@ -6,7 +6,9 @@ contestar. Así se puede probar sin Internet.
 
 from __future__ import annotations
 
-from datetime import date, datetime
+import secrets
+from dataclasses import astuple, dataclass
+from datetime import date, datetime, timedelta
 from zoneinfo import ZoneInfo
 
 from acompanante import acciones, db
@@ -208,6 +210,11 @@ BORRAR_SIN_NUMERO = (
     "Para ver los números, escribe /citas."
 )
 PREGUNTA_CAMBIAR = "¿Cambiar cita/fecha? Responde sí o no."
+CAMBIO_SIN_CONFIRMAR = (
+    "No he cambiado la cita.\n"
+    "Para confirmar el cambio, escribe solo sí.\n"
+    "Si quieres otra hora, pide el cambio otra vez."
+)
 NO_CAMBIADA = "No la he cambiado. No se ha cambiado nada."
 CAMBIO_SIN_DATOS = (
     "No sé qué cita quieres cambiar o cuándo.\n"
@@ -236,15 +243,25 @@ ANADIR_FECHA_MAL = (
 # porque solo hay una persona usando el bot.
 _pendientes: dict[str, list[Cita]] = {}
 
-# Citas que esperan un "sí" o un "no" para borrarse.
-_borrados_pendientes: dict[str, list[Cita]] = {}
-
 # Cambios de fecha y hora que esperan un "sí" o un "no":
 # cada elemento es la cita como está y la cita como quedará.
 _cambios_pendientes: dict[str, list[tuple[Cita, Cita]]] = {}
 
-# Tomas de tensión que esperan un "sí" o un "no" para borrarse.
-_tensiones_pendientes: dict[str, Tension] = {}
+MINUTOS_CADUCIDAD_BORRADO = 15
+
+
+@dataclass
+class _SolicitudBorrado:
+    referencia: str
+    tipo: str  # "citas", "tension", "medicacion" o "historial"
+    elementos: list
+    versiones: list[tuple]
+    expira: datetime
+
+
+# Solicitudes de borrado pendientes por chat, con referencia corta y caducidad.
+_solicitudes_borrado: dict[str, _SolicitudBorrado] = {}
+_referencias_borrado_usadas: set[str] = set()
 
 # Cita que espera la fecha y la hora nuevas después de pulsar "Cambiar".
 _cambios_por_boton: dict[str, Cita] = {}
@@ -258,10 +275,6 @@ _pasos_anadir: dict[str, dict] = {}
 # Paso a paso para apuntar un medicamento o una entrada del historial.
 _pasos_medicacion: dict[str, dict] = {}
 _pasos_historial: dict[str, dict] = {}
-
-# Medicamentos y entradas del historial que esperan un "sí" o un "no" para borrarse.
-_medicaciones_pendientes: dict[str, Medicacion] = {}
-_historial_pendientes: dict[str, EntradaHistorial] = {}
 
 # Medicamento o entrada del historial que se está modificando con sus pasos.
 _modificaciones_medicacion: dict[str, dict] = {}
@@ -312,22 +325,18 @@ def _texto_borrado(cita: Cita) -> str:
     return "\n".join(lineas)
 
 
-def _botones_borrar_citas(citas: list[Cita]) -> list[list[dict]]:
-    ids = ",".join(str(cita.id) for cita in citas)
+def _botones_borrado(tipo: str, referencia: str) -> list[list[dict]]:
     return [
         [
-            _boton("Sí", f"confirmar_borrar_citas:{ids}"),
-            _boton("No", f"cancelar_borrar_citas:{ids}"),
+            _boton("Sí", f"confirmar_borrar_{tipo}:{referencia}"),
+            _boton("No", f"cancelar_borrar_{tipo}:{referencia}"),
         ]
     ]
 
 
-def _respuesta_confirmar_borrado_citas(citas: list[Cita]) -> Respuesta:
-    if len(citas) == 1:
-        texto = _texto_borrado(citas[0])
-    else:
-        texto = _texto_borrados(citas)
-    return Respuesta(texto, botones=_botones_borrar_citas(citas))
+def _respuesta_confirmar_borrado_citas(citas: list[Cita], referencia: str) -> Respuesta:
+    texto = _texto_borrado(citas[0]) if len(citas) == 1 else _texto_borrados(citas)
+    return Respuesta(texto, botones=_botones_borrado("citas", referencia))
 
 
 def _texto_pedir_fecha(cita: Cita) -> str:
@@ -414,14 +423,10 @@ def _texto_borrado_tension(toma: Tension) -> str:
     )
 
 
-def _respuesta_confirmar_borrado_tension(toma: Tension) -> Respuesta:
-    botones = [
-        [
-            _boton("Sí", f"confirmar_borrar_tension:{toma.id}"),
-            _boton("No", f"cancelar_borrar_tension:{toma.id}"),
-        ]
-    ]
-    return Respuesta(_texto_borrado_tension(toma), botones=botones)
+def _respuesta_confirmar_borrado_tension(toma: Tension, referencia: str) -> Respuesta:
+    return Respuesta(
+        _texto_borrado_tension(toma), botones=_botones_borrado("tension", referencia)
+    )
 
 
 def _texto_no_existe_tension(numero: int) -> str:
@@ -595,14 +600,13 @@ def _texto_borrado_medicacion(medicacion: Medicacion) -> str:
     )
 
 
-def _respuesta_confirmar_borrado_medicacion(medicacion: Medicacion) -> Respuesta:
-    botones = [
-        [
-            _boton("Sí", f"confirmar_borrar_medicacion:{medicacion.id}"),
-            _boton("No", f"cancelar_borrar_medicacion:{medicacion.id}"),
-        ]
-    ]
-    return Respuesta(_texto_borrado_medicacion(medicacion), botones=botones)
+def _respuesta_confirmar_borrado_medicacion(
+    medicacion: Medicacion, referencia: str
+) -> Respuesta:
+    return Respuesta(
+        _texto_borrado_medicacion(medicacion),
+        botones=_botones_borrado("medicacion", referencia),
+    )
 
 
 def _linea_historial(entrada: EntradaHistorial) -> str:
@@ -639,14 +643,13 @@ def _texto_borrado_historial(entrada: EntradaHistorial) -> str:
     )
 
 
-def _respuesta_confirmar_borrado_historial(entrada: EntradaHistorial) -> Respuesta:
-    botones = [
-        [
-            _boton("Sí", f"confirmar_borrar_historial:{entrada.id}"),
-            _boton("No", f"cancelar_borrar_historial:{entrada.id}"),
-        ]
-    ]
-    return Respuesta(_texto_borrado_historial(entrada), botones=botones)
+def _respuesta_confirmar_borrado_historial(
+    entrada: EntradaHistorial, referencia: str
+) -> Respuesta:
+    return Respuesta(
+        _texto_borrado_historial(entrada),
+        botones=_botones_borrado("historial", referencia),
+    )
 
 
 def _fecha_de_hoy(texto: str, ahora: datetime) -> date:
@@ -950,11 +953,93 @@ def _primera_palabra(texto: str) -> str:
     return limpio.split()[0].strip(".,;:!¡¿?\"'")
 
 
+def _respuesta_cerrada(texto: str) -> str:
+    return texto.strip().lower().strip(".,;:!¡¿?\"' ")
+
+
+def _es_si_completo(texto: str) -> bool:
+    return _respuesta_cerrada(texto) in ("sí", "si", "s")
+
+
+def _es_no_completo(texto: str) -> bool:
+    return _respuesta_cerrada(texto) in ("no", "n")
+
+
 def _clave_chat(chat_id) -> str:
     return "local" if chat_id is None else str(chat_id)
 
 
-def _responder_borrar_tension(con, resto: str, clave: str) -> str:
+_CARGAR_BORRADO = {
+    "citas": db.obtener_cita,
+    "tension": db.obtener_tension,
+    "medicacion": db.obtener_medicacion,
+    "historial": db.obtener_entrada_historial,
+}
+
+
+def _crear_solicitud(
+    clave: str, tipo: str, elementos: list, ahora: datetime
+) -> _SolicitudBorrado:
+    referencia = secrets.token_urlsafe(6)
+    while referencia in _referencias_borrado_usadas:
+        referencia = secrets.token_urlsafe(6)
+    _referencias_borrado_usadas.add(referencia)
+    solicitud = _SolicitudBorrado(
+        referencia=referencia,
+        tipo=tipo,
+        elementos=elementos,
+        versiones=[astuple(elemento) for elemento in elementos],
+        expira=ahora + timedelta(minutes=MINUTOS_CADUCIDAD_BORRADO),
+    )
+    _solicitudes_borrado[clave] = solicitud
+    return solicitud
+
+
+def _siguen_iguales(con, solicitud: _SolicitudBorrado) -> bool:
+    cargar = _CARGAR_BORRADO[solicitud.tipo]
+    for elemento, version in zip(solicitud.elementos, solicitud.versiones):
+        try:
+            if astuple(cargar(con, elemento.id)) != version:
+                return False
+        except ValueError:
+            return False
+    return True
+
+
+def _texto_no_borrado(tipo: str) -> str:
+    return MEDICACION_NO_BORRADA if tipo == "medicacion" else NO_BORRADA
+
+
+def _ejecutar_borrado(con, solicitud: _SolicitudBorrado) -> Respuesta:
+    if solicitud.tipo == "citas":
+        for cita in solicitud.elementos:
+            acciones.borrar_cita(con, cita)
+        texto = CITA_BORRADA if len(solicitud.elementos) == 1 else CITAS_BORRADAS
+        return Respuesta(texto)
+    borrar, texto = {
+        "tension": (db.borrar_tension, TENSION_BORRADA),
+        "medicacion": (db.borrar_medicacion, MEDICACION_BORRADA),
+        "historial": (db.borrar_entrada_historial, HISTORIAL_BORRADA),
+    }[solicitud.tipo]
+    borrar(con, solicitud.elementos[0].id)
+    return Respuesta(texto)
+
+
+def _resolver_solicitud(
+    con, clave: str, solicitud: _SolicitudBorrado, cancelar: bool, ahora: datetime
+) -> Respuesta:
+    if ahora >= solicitud.expira or (
+        not cancelar and not _siguen_iguales(con, solicitud)
+    ):
+        _solicitudes_borrado.pop(clave, None)
+        return Respuesta(BOTON_CADUCADO)
+    _solicitudes_borrado.pop(clave, None)
+    if cancelar:
+        return Respuesta(_texto_no_borrado(solicitud.tipo))
+    return _ejecutar_borrado(con, solicitud)
+
+
+def _responder_borrar_tension(con, resto: str, clave: str, ahora: datetime) -> str:
     partes = resto.split()
     if len(partes) != 1:
         return BORRAR_TENSION_SIN_NUMERO
@@ -968,25 +1053,24 @@ def _responder_borrar_tension(con, resto: str, clave: str) -> str:
         return _texto_no_existe_tension(numero)
 
     toma = tomas[numero - 1]
-    _tensiones_pendientes[clave] = toma
-    return _respuesta_confirmar_borrado_tension(toma)
+    solicitud = _crear_solicitud(clave, "tension", [toma], ahora)
+    return _respuesta_confirmar_borrado_tension(toma, solicitud.referencia)
 
 
-def _responder_borrado(con, texto: str, chat_id) -> str:
+def _responder_borrado(con, texto: str, chat_id, ahora: datetime) -> str:
     clave = _clave_chat(chat_id)
-    _borrados_pendientes.pop(clave, None)
+    _solicitudes_borrado.pop(clave, None)
     _pendientes.pop(clave, None)
     _cambios_pendientes.pop(clave, None)
-    _tensiones_pendientes.pop(clave, None)
 
     orden, resto = _parsear_orden(texto)
 
     if orden == "borrar-tension":
-        return _responder_borrar_tension(con, resto, clave)
+        return _responder_borrar_tension(con, resto, clave, ahora)
 
     partes = resto.split()
     if partes and partes[0].lower() == "tension":
-        return _responder_borrar_tension(con, " ".join(partes[1:]), clave)
+        return _responder_borrar_tension(con, " ".join(partes[1:]), clave, ahora)
 
     if not partes:
         return BORRAR_SIN_NUMERO
@@ -1007,16 +1091,15 @@ def _responder_borrado(con, texto: str, chat_id) -> str:
         except ValueError:
             return _texto_no_existe(numero)
 
-    _borrados_pendientes[clave] = citas
-    return _respuesta_confirmar_borrado_citas(citas)
+    solicitud = _crear_solicitud(clave, "citas", citas, ahora)
+    return _respuesta_confirmar_borrado_citas(citas, solicitud.referencia)
 
 
 def _responder_cambiar(con, texto: str, chat_id) -> str:
     clave = _clave_chat(chat_id)
     _cambios_pendientes.pop(clave, None)
-    _borrados_pendientes.pop(clave, None)
+    _solicitudes_borrado.pop(clave, None)
     _pendientes.pop(clave, None)
-    _tensiones_pendientes.pop(clave, None)
 
     _orden, resto = _parsear_orden(texto)
     bloques = [bloque.strip() for bloque in resto.split(";") if bloque.strip()]
@@ -1065,9 +1148,8 @@ def _responder_cambiar(con, texto: str, chat_id) -> str:
 def _responder_anadir(texto: str, chat_id) -> str:
     clave = _clave_chat(chat_id)
     _pendientes.pop(clave, None)
-    _borrados_pendientes.pop(clave, None)
+    _solicitudes_borrado.pop(clave, None)
     _cambios_pendientes.pop(clave, None)
-    _tensiones_pendientes.pop(clave, None)
 
     _orden, resto = _parsear_orden(texto)
     bloques = [bloque.strip() for bloque in resto.split(";") if bloque.strip()]
@@ -1199,56 +1281,31 @@ def _responder_frase(
         _cambios_pendientes[clave] = [(cita_a_cambiar, nueva)]
         return Respuesta(_texto_cambio(cita_a_cambiar, nueva))
 
-    pendiente_medicacion = _medicaciones_pendientes.pop(clave, None)
-    if pendiente_medicacion is not None:
+    solicitud = _solicitudes_borrado.get(clave)
+    if solicitud is not None:
+        if imagen is None and ahora >= solicitud.expira:
+            _solicitudes_borrado.pop(clave, None)
+            return Respuesta(BOTON_CADUCADO)
         if imagen is None and _primera_palabra(texto) in ("sí", "si", "s"):
-            db.borrar_medicacion(con, pendiente_medicacion.id)
-            return MEDICACION_BORRADA
+            return _resolver_solicitud(con, clave, solicitud, False, ahora)
         if imagen is None and _primera_palabra(texto) in ("no", "n"):
-            return MEDICACION_NO_BORRADA
+            return _resolver_solicitud(con, clave, solicitud, True, ahora)
         # Si escribe otra cosa o manda una foto, se olvida el borrado.
-
-    pendiente_historial = _historial_pendientes.pop(clave, None)
-    if pendiente_historial is not None:
-        if imagen is None and _primera_palabra(texto) in ("sí", "si", "s"):
-            db.borrar_entrada_historial(con, pendiente_historial.id)
-            return HISTORIAL_BORRADA
-        if imagen is None and _primera_palabra(texto) in ("no", "n"):
-            return NO_BORRADA
-        # Si escribe otra cosa o manda una foto, se olvida el borrado.
-
-    pendiente_tension = _tensiones_pendientes.pop(clave, None)
-    if pendiente_tension is not None:
-        if imagen is None and _primera_palabra(texto) in ("sí", "si", "s"):
-            db.borrar_tension(con, pendiente_tension.id)
-            return TENSION_BORRADA
-        if imagen is None and _primera_palabra(texto) in ("no", "n"):
-            return NO_BORRADA
-        # Si escribe otra cosa o manda una foto, se olvida el borrado.
-
-    pendiente_borrado = _borrados_pendientes.pop(clave, None)
-    if pendiente_borrado:
-        if imagen is None and _primera_palabra(texto) in ("sí", "si", "s"):
-            for cita in pendiente_borrado:
-                acciones.borrar_cita(con, cita)
-            if len(pendiente_borrado) == 1:
-                return CITA_BORRADA
-            return CITAS_BORRADAS
-        if imagen is None and _primera_palabra(texto) in ("no", "n"):
-            return NO_BORRADA
-        # Si escribe otra cosa o manda una foto, se olvida el borrado.
+        _solicitudes_borrado.pop(clave, None)
 
     pendiente_cambio = _cambios_pendientes.pop(clave, None)
     if pendiente_cambio:
-        if imagen is None and _primera_palabra(texto) in ("sí", "si", "s"):
+        if imagen is None and _es_si_completo(texto):
             for cita, nueva in pendiente_cambio:
                 acciones.cambiar_cita(con, cita, nueva)
             if len(pendiente_cambio) == 1:
                 return _texto_cita_cambiada(pendiente_cambio[0][1])
             return _texto_citas_cambiadas(pendiente_cambio)
-        if imagen is None and _primera_palabra(texto) in ("no", "n"):
+        if imagen is None and _es_no_completo(texto):
             return NO_CAMBIADA
-        # Si escribe otra cosa o manda una foto, se olvida el cambio.
+        if imagen is None:
+            return CAMBIO_SIN_CONFIRMAR
+        # Si manda una foto, se olvida el cambio.
 
     pendiente = _pendientes.pop(clave, None)
 
@@ -1312,21 +1369,16 @@ def _responder(
     # Si es una orden válida, limpiar estados pendientes de otras órdenes
     if es_orden:
         clave = _clave_chat(chat_id)
-        if orden not in ("borrar", "borrar-tension"):
-            _borrados_pendientes.pop(clave, None)
+        _solicitudes_borrado.pop(clave, None)
         if orden != "cambiar":
             _cambios_pendientes.pop(clave, None)
         if orden != "añadir":
             _pendientes.pop(clave, None)
-        if orden not in ("borrar", "borrar-tension"):
-            _tensiones_pendientes.pop(clave, None)
         _pasos_anadir.pop(clave, None)
         _cambios_por_boton.pop(clave, None)
         _modificaciones_tension.pop(clave, None)
         _pasos_medicacion.pop(clave, None)
         _pasos_historial.pop(clave, None)
-        _medicaciones_pendientes.pop(clave, None)
-        _historial_pendientes.pop(clave, None)
         _modificaciones_medicacion.pop(clave, None)
         _modificaciones_historial.pop(clave, None)
 
@@ -1341,7 +1393,7 @@ def _responder(
     if es_orden and orden == "cambiar":
         return _responder_cambiar(con, texto, chat_id)
     if es_orden and orden in ("borrar", "borrar-tension"):
-        return _responder_borrado(con, texto, chat_id)
+        return _responder_borrado(con, texto, chat_id, ahora)
     if es_orden and orden == "tension":
         # Para tension, necesitamos las partes separadas como antes
         partes = texto.strip().split()
@@ -1435,22 +1487,23 @@ def _historial_por_id(con, valor: str) -> EntradaHistorial | None:
 
 def _limpiar_pendientes(clave: str) -> None:
     _pendientes.pop(clave, None)
-    _borrados_pendientes.pop(clave, None)
+    _solicitudes_borrado.pop(clave, None)
     _cambios_pendientes.pop(clave, None)
-    _tensiones_pendientes.pop(clave, None)
     _cambios_por_boton.pop(clave, None)
     _modificaciones_tension.pop(clave, None)
     _pasos_anadir.pop(clave, None)
     _pasos_medicacion.pop(clave, None)
     _pasos_historial.pop(clave, None)
-    _medicaciones_pendientes.pop(clave, None)
-    _historial_pendientes.pop(clave, None)
     _modificaciones_medicacion.pop(clave, None)
     _modificaciones_historial.pop(clave, None)
 
 
-def responder_callback(con, cfg: Config, datos: str, chat_id=None) -> Respuesta:
+def responder_callback(
+    con, cfg: Config, datos: str, chat_id=None, ahora: datetime | None = None
+) -> Respuesta:
     """Responde a un botón pulsado en Telegram."""
+    if ahora is None:
+        ahora = ahora_local(cfg)
     clave = _clave_chat(chat_id)
     prefijo, _, valor = datos.partition(":")
 
@@ -1467,16 +1520,16 @@ def responder_callback(con, cfg: Config, datos: str, chat_id=None) -> Respuesta:
         if cita is None:
             return Respuesta(BOTON_CADUCADO)
         _limpiar_pendientes(clave)
-        _borrados_pendientes[clave] = [cita]
-        return _respuesta_confirmar_borrado_citas([cita])
+        solicitud = _crear_solicitud(clave, "citas", [cita], ahora)
+        return _respuesta_confirmar_borrado_citas([cita], solicitud.referencia)
 
     if prefijo == "borrar_tension":
         toma = _tension_por_id(con, valor)
         if toma is None:
             return Respuesta(BOTON_CADUCADO)
         _limpiar_pendientes(clave)
-        _tensiones_pendientes[clave] = toma
-        return _respuesta_confirmar_borrado_tension(toma)
+        solicitud = _crear_solicitud(clave, "tension", [toma], ahora)
+        return _respuesta_confirmar_borrado_tension(toma, solicitud.referencia)
 
     if prefijo == "modificar_tension":
         toma = _tension_por_id(con, valor)
@@ -1491,8 +1544,8 @@ def responder_callback(con, cfg: Config, datos: str, chat_id=None) -> Respuesta:
         if medicacion is None:
             return Respuesta(BOTON_CADUCADO)
         _limpiar_pendientes(clave)
-        _medicaciones_pendientes[clave] = medicacion
-        return _respuesta_confirmar_borrado_medicacion(medicacion)
+        solicitud = _crear_solicitud(clave, "medicacion", [medicacion], ahora)
+        return _respuesta_confirmar_borrado_medicacion(medicacion, solicitud.referencia)
 
     if prefijo == "modificar_medicacion":
         medicacion = _medicacion_por_id(con, valor)
@@ -1515,8 +1568,8 @@ def responder_callback(con, cfg: Config, datos: str, chat_id=None) -> Respuesta:
         if entrada is None:
             return Respuesta(BOTON_CADUCADO)
         _limpiar_pendientes(clave)
-        _historial_pendientes[clave] = entrada
-        return _respuesta_confirmar_borrado_historial(entrada)
+        solicitud = _crear_solicitud(clave, "historial", [entrada], ahora)
+        return _respuesta_confirmar_borrado_historial(entrada, solicitud.referencia)
 
     if prefijo == "modificar_historial":
         entrada = _historial_por_id(con, valor)
@@ -1533,48 +1586,12 @@ def responder_callback(con, cfg: Config, datos: str, chat_id=None) -> Respuesta:
             HISTORIAL_CAMBIA_DESCRIPCION.format(actual=entrada.descripcion)
         )
 
-    if prefijo in ("confirmar_borrar_citas", "cancelar_borrar_citas"):
-        citas = _borrados_pendientes.get(clave)
-        ids = ",".join(str(cita.id) for cita in citas) if citas else ""
-        if not citas or valor != ids:
+    if prefijo.startswith(("confirmar_borrar_", "cancelar_borrar_")):
+        tipo = prefijo.split("borrar_", 1)[1]
+        solicitud = _solicitudes_borrado.get(clave)
+        if solicitud is None or solicitud.referencia != valor or solicitud.tipo != tipo:
             return Respuesta(BOTON_CADUCADO)
-        _borrados_pendientes.pop(clave, None)
-        if prefijo == "cancelar_borrar_citas":
-            return Respuesta(NO_BORRADA)
-        for cita in citas:
-            acciones.borrar_cita(con, cita)
-        if len(citas) == 1:
-            return Respuesta(CITA_BORRADA)
-        return Respuesta(CITAS_BORRADAS)
-
-    if prefijo in ("confirmar_borrar_tension", "cancelar_borrar_tension"):
-        toma = _tensiones_pendientes.get(clave)
-        if toma is None or valor != str(toma.id):
-            return Respuesta(BOTON_CADUCADO)
-        _tensiones_pendientes.pop(clave, None)
-        if prefijo == "cancelar_borrar_tension":
-            return Respuesta(NO_BORRADA)
-        db.borrar_tension(con, toma.id)
-        return Respuesta(TENSION_BORRADA)
-
-    if prefijo in ("confirmar_borrar_medicacion", "cancelar_borrar_medicacion"):
-        medicacion = _medicaciones_pendientes.get(clave)
-        if medicacion is None or valor != str(medicacion.id):
-            return Respuesta(BOTON_CADUCADO)
-        _medicaciones_pendientes.pop(clave, None)
-        if prefijo == "cancelar_borrar_medicacion":
-            return Respuesta(MEDICACION_NO_BORRADA)
-        db.borrar_medicacion(con, medicacion.id)
-        return Respuesta(MEDICACION_BORRADA)
-
-    if prefijo in ("confirmar_borrar_historial", "cancelar_borrar_historial"):
-        entrada = _historial_pendientes.get(clave)
-        if entrada is None or valor != str(entrada.id):
-            return Respuesta(BOTON_CADUCADO)
-        _historial_pendientes.pop(clave, None)
-        if prefijo == "cancelar_borrar_historial":
-            return Respuesta(NO_BORRADA)
-        db.borrar_entrada_historial(con, entrada.id)
-        return Respuesta(HISTORIAL_BORRADA)
+        cancelar = prefijo.startswith("cancelar_")
+        return _resolver_solicitud(con, clave, solicitud, cancelar, ahora)
 
     return Respuesta(BOTON_CADUCADO)

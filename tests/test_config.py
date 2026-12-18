@@ -19,6 +19,11 @@ def test_hora_aviso_vispera_desde_el_entorno():
     assert leer_config({"HORA_AVISO_VISPERA": "20:30"}).hora_aviso_vispera == "20:30"
 
 
+@pytest.mark.parametrize("hora", ["8:30", "8.30"])
+def test_hora_aviso_dia_acepta_dos_y_punto(hora):
+    assert leer_config({"HORA_AVISO_DIA": hora}).hora_aviso_dia == hora
+
+
 def test_configuracion_entero_mal_avisa_en_espanol():
     with pytest.raises(ValueError, match="DIAS_ANTES tiene que ser un número entero"):
         leer_config({"DIAS_ANTES": "abc"})
