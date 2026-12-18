@@ -3,6 +3,7 @@
 Usan datos inventados y no se conectan a Internet.
 """
 
+import os
 import re
 import shutil
 import subprocess
@@ -18,6 +19,42 @@ from acompanante.modelos import Cita, Tension
 from acompanante.notificador import ErrorDeEnvio, NotificadorTelegram
 
 RAIZ = Path(__file__).resolve().parents[1]
+PATRON_TELEGRAM = re.compile(r"(?<!\d)\d{8,10}:[A-Za-z0-9_-]{35}(?!\w)")
+PATRON_CLAVE = re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----")
+
+
+def archivos_versionados(raiz: Path) -> list[str]:
+    resultado = subprocess.run(
+        ["git", "-C", str(raiz), "ls-files", "-z"],
+        capture_output=True,
+        check=True,
+    )
+    return [os.fsdecode(ruta) for ruta in resultado.stdout.split(b"\0") if ruta]
+
+
+def buscar_tokens_reales(raiz: Path) -> list[str]:
+    if shutil.which("git") and (raiz / ".git").exists():
+        rutas = [raiz / ruta for ruta in archivos_versionados(raiz)]
+    else:
+        rutas = [
+            ruta
+            for ruta in raiz.rglob("*")
+            if ruta.is_file()
+            and not any(
+                parte in {".git", ".venv", "datos", "__pycache__"}
+                for parte in ruta.parts
+            )
+            and ruta.name != ".env"
+        ]
+    encontrados = []
+    for ruta in rutas:
+        try:
+            texto = ruta.read_text(encoding="utf-8")
+        except (UnicodeDecodeError, OSError):
+            continue
+        if PATRON_TELEGRAM.search(texto) or PATRON_CLAVE.search(texto):
+            encontrados.append(str(ruta.relative_to(raiz)))
+    return encontrados
 
 
 def test_el_bot_ignora_mensajes_de_otro_chat(cfg, monkeypatch):
@@ -76,13 +113,7 @@ def test_gitignore_bloquea_secretos_datos_y_respaldos():
 def test_no_hay_archivos_sensibles_rastreados_por_git():
     if shutil.which("git") is None or not (RAIZ / ".git").exists():
         pytest.skip("No hay repositorio git en este entorno")
-    resultado = subprocess.run(
-        ["git", "-C", str(RAIZ), "ls-files"],
-        capture_output=True,
-        text=True,
-        check=True,
-    )
-    archivos = resultado.stdout.splitlines()
+    archivos = archivos_versionados(RAIZ)
     prohibidos = [
         archivo
         for archivo in archivos
@@ -107,7 +138,12 @@ def test_el_env_de_ejemplo_no_trae_claves():
     assert valores.get("IA_PROVEEDOR", "ninguno") in ("", "ninguno")
 
 
-def test_los_errores_de_telegram_no_filtran_el_token():
+def test_un_error_de_red_sin_url_no_anade_el_token():
+    """Un fallo genérico sin la URL no añade el token.
+
+    El saneamiento de errores que sí incluyen la URL de la petición se hará
+    en un cambio separado del notificador; esta prueba no cubre ese caso.
+    """
     token = "123456789:CLAVE_DE_PRUEBA_INVENTADA"
 
     def abrir_falla(peticion, timeout=None):
@@ -121,33 +157,23 @@ def test_los_errores_de_telegram_no_filtran_el_token():
 
 
 def test_no_hay_tokens_reales_en_archivos_del_repositorio():
-    patron_telegram = re.compile(r"(?<!\d)\d{8,10}:[A-Za-z0-9_-]{35}(?!\w)")
-    patron_clave = re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----")
-    if shutil.which("git") and (RAIZ / ".git").exists():
-        resultado = subprocess.run(
-            ["git", "-C", str(RAIZ), "ls-files"],
-            capture_output=True,
-            text=True,
-            check=True,
-        )
-        rutas = [RAIZ / ruta for ruta in resultado.stdout.splitlines()]
-    else:
-        rutas = [
-            ruta
-            for ruta in RAIZ.rglob("*")
-            if ruta.is_file()
-            and not any(parte in {".git", ".venv", "datos", "__pycache__"} for parte in ruta.parts)
-            and ruta.name != ".env"
-        ]
-    encontrados = []
-    for ruta in rutas:
-        try:
-            texto = ruta.read_text(encoding="utf-8")
-        except (UnicodeDecodeError, OSError):
-            continue
-        if patron_telegram.search(texto) or patron_clave.search(texto):
-            encontrados.append(str(ruta.relative_to(RAIZ)))
-    assert encontrados == []
+    assert buscar_tokens_reales(RAIZ) == []
+
+
+def test_detector_encuentra_token_en_archivo_con_tilde(tmp_path):
+    if shutil.which("git") is None:
+        pytest.skip("No hay git en este entorno")
+    subprocess.run(
+        ["git", "-C", str(tmp_path), "init"], capture_output=True, check=True
+    )
+    token = "123456789:" + ("A" * 35)
+    (tmp_path / "revisión.txt").write_text(f"TOKEN={token}\n", encoding="utf-8")
+    subprocess.run(
+        ["git", "-C", str(tmp_path), "add", "revisión.txt"],
+        capture_output=True,
+        check=True,
+    )
+    assert buscar_tokens_reales(tmp_path) == ["revisión.txt"]
 
 
 def test_no_se_usan_eval_exec_ni_ordenes_del_sistema_en_la_app():
