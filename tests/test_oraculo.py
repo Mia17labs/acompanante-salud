@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import shutil
+import subprocess
 import sys
 from pathlib import Path
 
@@ -23,11 +25,23 @@ def _cargar_oraculo():
 oraculo = _cargar_oraculo()
 
 
+def git(raiz, *argumentos):
+    subprocess.run(
+        ["git", "-C", str(raiz), *argumentos],
+        capture_output=True,
+        check=True,
+    )
+
+
 def test_proyecto_actual_sin_hallazgos_estaticos():
     assert oraculo.revisar_sintaxis(RAIZ) == []
     assert oraculo.revisar_tipado_obsoleto(RAIZ) == []
     assert oraculo.revisar_secretos(RAIZ) == []
-    assert oraculo.revisar_proteccion(RAIZ) == []
+    assert [
+        hallazgo
+        for hallazgo in oraculo.revisar_proteccion(RAIZ)
+        if hallazgo.nivel == "error"
+    ] == []
 
 
 def test_detecta_error_de_sintaxis(tmp_path):
@@ -99,6 +113,78 @@ def test_revisa_gitignore_y_basura_de_macos(tmp_path):
     )
     (tmp_path / ".DS_Store").unlink()
     assert oraculo.revisar_proteccion(tmp_path) == []
+
+
+def test_carpeta_privada_ignorada_por_git_no_se_analiza(tmp_path):
+    if shutil.which("git") is None:
+        pytest.skip("No hay git en este entorno")
+    git(tmp_path, "init")
+    (tmp_path / ".gitignore").write_text(
+        ".env\ndatos/\n*.db\n.dev.vars\n.DS_Store\nprivado/\n", encoding="utf-8"
+    )
+    git(tmp_path, "add", ".gitignore")
+    (tmp_path / "privado").mkdir()
+    (tmp_path / "privado" / "roto.py").write_text("def roto(:\n", encoding="utf-8")
+    token = "123456789:" + "A" * 35
+    (tmp_path / "privado" / "secreto.py").write_text(
+        f'TOKEN = "{token}"\n', encoding="utf-8"
+    )
+    assert oraculo.revisar_sintaxis(tmp_path) == []
+    assert oraculo.revisar_tipado_obsoleto(tmp_path) == []
+    assert oraculo.revisar_secretos(tmp_path) == []
+
+
+def test_sin_git_usa_alcance_seguro(tmp_path):
+    (tmp_path / "bueno.py").write_text("x = 1\n", encoding="utf-8")
+    (tmp_path / "acompanante").mkdir()
+    (tmp_path / "acompanante" / "roto.py").write_text("def roto(:\n", encoding="utf-8")
+    (tmp_path / "privado").mkdir()
+    (tmp_path / "privado" / "roto.py").write_text("def privado(:\n", encoding="utf-8")
+    (tmp_path / ".oculta").mkdir()
+    (tmp_path / ".oculta" / "roto.py").write_text("def oculta(:\n", encoding="utf-8")
+    hallazgos = oraculo.revisar_sintaxis(tmp_path)
+    assert [hallazgo.archivo for hallazgo in hallazgos] == ["acompanante/roto.py"]
+
+
+def test_ds_store_ignorado_es_aviso_y_rastreado_es_error(tmp_path, capsys):
+    if shutil.which("git") is None:
+        pytest.skip("No hay git en este entorno")
+    git(tmp_path, "init")
+    (tmp_path / ".gitignore").write_text(
+        ".env\ndatos/\n*.db\n.dev.vars\n.DS_Store\n", encoding="utf-8"
+    )
+    git(tmp_path, "add", ".gitignore")
+    (tmp_path / ".DS_Store").write_bytes(b"basura")
+    hallazgos = oraculo.revisar_proteccion(tmp_path)
+    assert len(hallazgos) == 1
+    assert hallazgos[0].codigo == "basura-macos"
+    assert hallazgos[0].nivel == "aviso"
+    codigo = oraculo.main(["--raiz", str(tmp_path), "--sin-pruebas", "--json"])
+    datos = json.loads(capsys.readouterr().out)
+    assert codigo == 0
+    assert datos["ok"] is True
+    assert datos["hallazgos"][0]["nivel"] == "aviso"
+
+    git(tmp_path, "add", "-f", ".DS_Store")
+    hallazgos = oraculo.revisar_proteccion(tmp_path)
+    assert any(
+        hallazgo.codigo == "archivo-prohibido" and hallazgo.nivel == "error"
+        for hallazgo in hallazgos
+    )
+    assert not any(hallazgo.codigo == "basura-macos" for hallazgo in hallazgos)
+    assert oraculo.main(["--raiz", str(tmp_path), "--sin-pruebas", "--json"]) == 1
+
+
+def test_revisar_secretos_encuentra_archivo_con_tilde(tmp_path):
+    if shutil.which("git") is None:
+        pytest.skip("No hay git en este entorno")
+    git(tmp_path, "init")
+    token = "123456789:" + "A" * 35
+    (tmp_path / "revisión.txt").write_text(f"TOKEN={token}\n", encoding="utf-8")
+    git(tmp_path, "add", "revisión.txt")
+    hallazgos = oraculo.revisar_secretos(tmp_path)
+    assert [hallazgo.archivo for hallazgo in hallazgos] == ["revisión.txt"]
+    assert hallazgos[0].codigo == "token-telegram"
 
 
 def test_ordena_linea_y_ejecuta_revision_completa(tmp_path):

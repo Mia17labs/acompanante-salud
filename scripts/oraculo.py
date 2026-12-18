@@ -10,6 +10,7 @@ from __future__ import annotations
 import argparse
 import ast
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -62,6 +63,7 @@ PATRONES_SECRETOS = (
     ),
 )
 PATRONES_GITIGNORE = (".env", "datos/", "*.db", ".dev.vars", ".DS_Store")
+CARPETAS_SEGURAS = {"acompanante", "scripts", "tests"}
 
 
 @dataclass
@@ -70,16 +72,58 @@ class Hallazgo:
     linea: int
     codigo: str
     mensaje: str
+    nivel: str = "error"
+
+
+def _archivos_rastreados(raiz: Path) -> list[Path] | None:
+    if not (raiz / ".git").exists() or not shutil.which("git"):
+        return None
+    resultado = subprocess.run(
+        ["git", "-C", str(raiz), "ls-files", "-z"],
+        capture_output=True,
+    )
+    if resultado.returncode != 0:
+        return None
+    return [
+        raiz / os.fsdecode(ruta)
+        for ruta in resultado.stdout.split(b"\0")
+        if ruta
+    ]
+
+
+def _archivos_seguros(raiz: Path, patron: str) -> list[Path]:
+    archivos = [
+        ruta
+        for ruta in sorted(raiz.glob(patron))
+        if ruta.is_file()
+        and not ruta.is_symlink()
+        and not ruta.name.startswith(".")
+    ]
+    for nombre in sorted(CARPETAS_SEGURAS):
+        carpeta = raiz / nombre
+        if not carpeta.is_dir() or carpeta.is_symlink():
+            continue
+        for ruta in sorted(carpeta.rglob(patron)):
+            if not ruta.is_file() or ruta.is_symlink():
+                continue
+            relativa = ruta.relative_to(raiz)
+            if set(relativa.parts) & CARPETAS_IGNORADAS or any(
+                parte.startswith(".") for parte in relativa.parts
+            ):
+                continue
+            archivos.append(ruta)
+    return sorted(set(archivos))
 
 
 def _archivos_python(raiz: Path) -> list[Path]:
-    archivos = []
-    for ruta in sorted(raiz.rglob("*.py")):
-        partes = set(ruta.relative_to(raiz).parts)
-        if partes & CARPETAS_IGNORADAS:
-            continue
-        archivos.append(ruta)
-    return archivos
+    rastreados = _archivos_rastreados(raiz)
+    if rastreados is not None:
+        return sorted(
+            ruta
+            for ruta in rastreados
+            if ruta.suffix == ".py" and not ruta.is_symlink()
+        )
+    return _archivos_seguros(raiz, "*.py")
 
 
 def _relativa(ruta: Path, raiz: Path) -> str:
@@ -188,25 +232,10 @@ def revisar_tipado_obsoleto(raiz: Path) -> list[Hallazgo]:
 
 
 def _archivos_del_proyecto(raiz: Path) -> list[Path]:
-    if (raiz / ".git").exists() and shutil.which("git"):
-        resultado = subprocess.run(
-            ["git", "-C", str(raiz), "ls-files"],
-            capture_output=True,
-            text=True,
-        )
-        if resultado.returncode == 0:
-            return [raiz / ruta for ruta in resultado.stdout.splitlines() if ruta]
-    archivos = []
-    for ruta in raiz.rglob("*"):
-        if not ruta.is_file():
-            continue
-        partes = set(ruta.relative_to(raiz).parts)
-        if partes & CARPETAS_IGNORADAS:
-            continue
-        if ruta.name == ".env":
-            continue
-        archivos.append(ruta)
-    return sorted(archivos)
+    rastreados = _archivos_rastreados(raiz)
+    if rastreados is not None:
+        return [ruta for ruta in rastreados if not ruta.is_symlink()]
+    return _archivos_seguros(raiz, "*")
 
 
 def revisar_secretos(raiz: Path) -> list[Hallazgo]:
@@ -249,43 +278,71 @@ def revisar_proteccion(raiz: Path) -> list[Hallazgo]:
                         f"Falta el patrón {patron} en .gitignore.",
                     )
                 )
-    if (raiz / ".git").exists() and shutil.which("git"):
-        resultado = subprocess.run(
-            ["git", "-C", str(raiz), "ls-files"],
-            capture_output=True,
-            text=True,
-        )
-        if resultado.returncode == 0:
-            for archivo in resultado.stdout.splitlines():
-                nombre = Path(archivo).name
-                if (
-                    archivo == ".env"
-                    or archivo.startswith("datos/")
-                    or archivo.endswith(".db")
-                    or nombre == ".DS_Store"
-                    or nombre.startswith("._")
-                ):
-                    hallazgos.append(
-                        Hallazgo(
-                            archivo,
-                            0,
-                            "archivo-prohibido",
-                            "Este archivo sensible no debería estar rastreado por git.",
-                        )
+    rastreados = _archivos_rastreados(raiz)
+    nombres_rastreados: set[str] = set()
+    if rastreados is not None:
+        for ruta in rastreados:
+            archivo = _relativa(ruta, raiz).replace("\\", "/")
+            nombres_rastreados.add(archivo)
+            nombre = ruta.name
+            if (
+                archivo == ".env"
+                or archivo.startswith("datos/")
+                or archivo.endswith(".db")
+                or nombre == ".DS_Store"
+                or nombre.startswith("._")
+            ):
+                hallazgos.append(
+                    Hallazgo(
+                        archivo,
+                        0,
+                        "archivo-prohibido",
+                        "Este archivo sensible no debería estar rastreado por git.",
                     )
+                )
     for ruta in raiz.rglob("*"):
         partes = set(ruta.relative_to(raiz).parts)
         if partes & CARPETAS_IGNORADAS:
             continue
-        if ruta.is_file() and (
+        if not ruta.is_file() or not (
             ruta.name == ".DS_Store" or ruta.name.startswith("._")
         ):
+            continue
+        archivo = _relativa(ruta, raiz).replace("\\", "/")
+        if archivo in nombres_rastreados:
+            continue
+        if rastreados is None:
             hallazgos.append(
                 Hallazgo(
-                    _relativa(ruta, raiz),
+                    archivo,
                     0,
                     "basura-macos",
-                    "Hay un archivo basura de macOS; bórralo.",
+                    "Hay un archivo basura de macOS; puedes borrarlo.",
+                    "aviso",
+                )
+            )
+            continue
+        resultado = subprocess.run(
+            ["git", "-C", str(raiz), "check-ignore", "-q", "--", archivo],
+            capture_output=True,
+        )
+        if resultado.returncode == 0:
+            hallazgos.append(
+                Hallazgo(
+                    archivo,
+                    0,
+                    "basura-macos",
+                    "Archivo basura de macOS ignorado por Git; puedes borrarlo.",
+                    "aviso",
+                )
+            )
+        else:
+            hallazgos.append(
+                Hallazgo(
+                    archivo,
+                    0,
+                    "basura-macos",
+                    "Hay un archivo basura de macOS sin ignorar; bórralo o añádelo a .gitignore.",
                 )
             )
     return hallazgos
@@ -342,7 +399,9 @@ def main(argv: list[str] | None = None) -> int:
     pruebas = {"ejecutadas": False, "codigo": 0, "resumen": "no ejecutadas"}
     if not args.sin_pruebas:
         pruebas = ejecutar_pruebas(raiz)
-    ok = not hallazgos and (not pruebas["ejecutadas"] or pruebas["codigo"] == 0)
+    errores = [hallazgo for hallazgo in hallazgos if hallazgo.nivel != "aviso"]
+    avisos = [hallazgo for hallazgo in hallazgos if hallazgo.nivel == "aviso"]
+    ok = not errores and (not pruebas["ejecutadas"] or pruebas["codigo"] == 0)
 
     if args.json:
         print(
@@ -361,15 +420,18 @@ def main(argv: list[str] | None = None) -> int:
 
     print("Oráculo del Acompañante de salud")
     print(f"Revisando: {raiz}")
-    if hallazgos:
-        print(f"Hallazgos: {len(hallazgos)}")
-        for hallazgo in hallazgos:
-            ubicacion = hallazgo.archivo
-            if hallazgo.linea:
-                ubicacion += f":{hallazgo.linea}"
-            print(f" - {ubicacion} [{hallazgo.codigo}] {hallazgo.mensaje}")
+    if errores:
+        print(f"Hallazgos: {len(errores)}")
     else:
         print("Hallazgos: ninguno")
+    if avisos:
+        print(f"Avisos: {len(avisos)}")
+    for hallazgo in hallazgos:
+        ubicacion = hallazgo.archivo
+        if hallazgo.linea:
+            ubicacion += f":{hallazgo.linea}"
+        sufijo = " (aviso)" if hallazgo.nivel == "aviso" else ""
+        print(f" - {ubicacion} [{hallazgo.codigo}]{sufijo} {hallazgo.mensaje}")
     if pruebas["ejecutadas"]:
         estado = "correctas" if pruebas["codigo"] == 0 else "con fallos"
         print(f"Pruebas: {estado} ({pruebas['resumen']})")
